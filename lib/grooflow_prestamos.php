@@ -2350,7 +2350,9 @@ function grooflow_prestamos_dispatch(PDO $pdo, string $path, string $method): bo
             return true;
         }
         if ($path === '/prestamos' && $method === 'POST') {
-            api_json_response(['ok' => true, 'item' => grooflow_prestamos_create($pdo, api_request_json())]);
+            $item = grooflow_prestamos_create($pdo, api_request_json());
+            grooflow_audit_safe($pdo, 'prestamos.create', 'prestamo', $item['id'] ?? null, ['nombre' => $item['nombre'] ?? null, 'monto' => $item['monto'] ?? null]);
+            api_json_response(['ok' => true, 'item' => $item]);
 
             return true;
         }
@@ -2365,18 +2367,29 @@ function grooflow_prestamos_dispatch(PDO $pdo, string $path, string $method): bo
             return true;
         }
         if (preg_match('#^/prestamos/(\d+)$#', $path, $m) && $method === 'PUT') {
-            api_json_response(['ok' => true, 'item' => grooflow_prestamos_update($pdo, (int) $m[1], api_request_json())]);
+            $item = grooflow_prestamos_update($pdo, (int) $m[1], api_request_json());
+            grooflow_audit_safe($pdo, 'prestamos.update', 'prestamo', (int) $m[1], ['estado' => $item['estado'] ?? null]);
+            api_json_response(['ok' => true, 'item' => $item]);
 
             return true;
         }
         if (preg_match('#^/prestamos/(\d+)$#', $path, $m) && $method === 'DELETE') {
+            $before = null;
+            try {
+                $before = grooflow_prestamos_row_to_app($pdo, grooflow_prestamos_find($pdo, (int) $m[1]), false);
+            } catch (Throwable) {
+                // Si no existe, delete() devolverá el error correspondiente.
+            }
             grooflow_prestamos_delete($pdo, (int) $m[1]);
+            grooflow_audit_safe($pdo, 'prestamos.delete', 'prestamo', (int) $m[1], ['snapshot' => $before]);
             api_json_response(['ok' => true]);
 
             return true;
         }
         if (preg_match('#^/prestamos/(\d+)/regenerar$#', $path, $m) && $method === 'POST') {
-            api_json_response(['ok' => true, 'item' => grooflow_prestamos_regenerar($pdo, (int) $m[1], api_request_json())]);
+            $item = grooflow_prestamos_regenerar($pdo, (int) $m[1], api_request_json());
+            grooflow_audit_safe($pdo, 'prestamos.regenerar', 'prestamo', (int) $m[1]);
+            api_json_response(['ok' => true, 'item' => $item]);
 
             return true;
         }
@@ -2388,24 +2401,31 @@ function grooflow_prestamos_dispatch(PDO $pdo, string $path, string $method): bo
                 return true;
             }
             if ($method === 'PUT' || $method === 'POST') {
-                api_json_response(['ok' => true, 'item' => grooflow_prestamos_put_pdf($pdo, $pid, api_request_json())]);
+                $item = grooflow_prestamos_put_pdf($pdo, $pid, api_request_json());
+                grooflow_audit_safe($pdo, 'prestamos.pdf_upload', 'prestamo', $pid, ['nombre' => $item['nombre'] ?? null, 'hash' => $item['hash'] ?? null]);
+                api_json_response(['ok' => true, 'item' => $item]);
 
                 return true;
             }
             if ($method === 'DELETE') {
                 grooflow_prestamos_delete_pdf($pdo, $pid);
+                grooflow_audit_safe($pdo, 'prestamos.pdf_delete', 'prestamo', $pid);
                 api_json_response(['ok' => true]);
 
                 return true;
             }
         }
         if (preg_match('#^/prestamos/cuotas/(\d+)$#', $path, $m) && $method === 'PUT') {
-            api_json_response(['ok' => true, 'item' => grooflow_prestamos_update_cuota($pdo, (int) $m[1], api_request_json())]);
+            $item = grooflow_prestamos_update_cuota($pdo, (int) $m[1], api_request_json());
+            grooflow_audit_safe($pdo, 'prestamos.cuota_update', 'prestamo_cuota', (int) $m[1], ['cuota' => $item['cuota'] ?? null]);
+            api_json_response(['ok' => true, 'item' => $item]);
 
             return true;
         }
         if (preg_match('#^/prestamos/cuotas/(\d+)/marcar$#', $path, $m) && $method === 'POST') {
-            api_json_response(['ok' => true, 'item' => grooflow_prestamos_marcar_cuota($pdo, (int) $m[1], api_request_json())]);
+            $item = grooflow_prestamos_marcar_cuota($pdo, (int) $m[1], api_request_json());
+            grooflow_audit_safe($pdo, 'prestamos.cuota_marcar', 'prestamo_cuota', (int) $m[1], ['pagado' => $item['pagado'] ?? null]);
+            api_json_response(['ok' => true, 'item' => $item]);
 
             return true;
         }
@@ -2418,7 +2438,8 @@ function grooflow_prestamos_dispatch(PDO $pdo, string $path, string $method): bo
 
         return true;
     } catch (Throwable $e) {
-        api_json_response(['ok' => false, 'error' => $e->getMessage()], 400);
+        $status = ($e instanceof RuntimeException && str_contains(mb_strtolower($e->getMessage()), 'permiso')) ? 403 : 400;
+        api_json_response(['ok' => false, 'error' => $e->getMessage()], $status);
 
         return true;
     }

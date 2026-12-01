@@ -1,6 +1,21 @@
 RewriteEngine On
 RewriteBase /grooflow/api/
 
+# Rutas ocultas (.env, .git, .grooflow-canonical-backup/, .grooflow-canonical.json…) → 403.
+# /.well-known/ se deja pasar para la renovación SSL de Hostinger.
+RewriteRule (^|/)\.(?!well-known(/|$)) - [F,L]
+
+# Respaldo sin mod_rewrite: archivos que empiezan por punto.
+<FilesMatch "^\.(?!well-known)">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
 RewriteCond %{HTTP:Authorization} .
 RewriteRule ^ - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
 

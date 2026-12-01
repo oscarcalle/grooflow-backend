@@ -637,9 +637,111 @@ function grooflow_extornos_can_pay(PDO $pdo): bool
     if (grooflow_extornos_can($pdo, 'editar') || grooflow_extornos_can($pdo, 'configurar')) {
         return true;
     }
-    $ctx = grooflow_access_context($pdo);
 
-    return !empty($ctx['actions']['Tesorería']['ver']);
+    return grooflow_extornos_tesoreria_can_pay(grooflow_access_context($pdo));
+}
+
+/** Pagar mueve dinero: se exige escritura explícita en Tesorería, no solo lectura. */
+function grooflow_extornos_tesoreria_can_pay(array $ctx): bool
+{
+    $tes = $ctx['actions']['Tesorería'] ?? [];
+
+    return !empty($tes['editar']) || !empty($tes['configurar']);
+}
+
+/**
+ * Sedes permitidas (claves normalizadas) para el usuario actual.
+ * null = sin restricción (admin o acceso a todas las sedes).
+ *
+ * @return array<string, true>|null
+ */
+function grooflow_extornos_sede_keys(PDO $pdo): ?array
+{
+    return grooflow_extornos_sede_keys_for_ctx(grooflow_access_context($pdo));
+}
+
+/** @return array<string, true>|null */
+function grooflow_extornos_sede_keys_for_ctx(array $ctx): ?array
+{
+    if (!empty($ctx['admin']) || !empty($ctx['allSedes'])) {
+        return null;
+    }
+    require_once __DIR__ . '/grooflow_sedes.php';
+    $keys = [];
+    foreach ((array) ($ctx['sedes'] ?? []) as $sede) {
+        $k = grooflow_normalize_sede_key((string) $sede);
+        if ($k !== '') {
+            $keys[$k] = true;
+        }
+    }
+
+    return $keys;
+}
+
+/** Un extorno es visible si su sede está asignada al usuario o si él lo creó. */
+function grooflow_extornos_row_in_scope(PDO $pdo, array $row): bool
+{
+    [, $userId] = grooflow_extornos_user();
+
+    return grooflow_extornos_row_in_scope_for(grooflow_extornos_sede_keys($pdo), $userId, $row);
+}
+
+/** @param array<string, true>|null $keys */
+function grooflow_extornos_row_in_scope_for(?array $keys, int $userId, array $row): bool
+{
+    if ($keys === null) {
+        return true;
+    }
+    if ($userId > 0 && (int) ($row['created_by'] ?? 0) === $userId) {
+        return true;
+    }
+
+    return isset($keys[grooflow_normalize_sede_key((string) ($row['sede'] ?? ''))]);
+}
+
+/** Al crear/editar, la sede elegida debe estar entre las asignadas (borradores sin sede se permiten). */
+function grooflow_extornos_assert_sede_value(PDO $pdo, string $sede): void
+{
+    $keys = grooflow_extornos_sede_keys($pdo);
+    if ($keys === null) {
+        return;
+    }
+    $sede = trim($sede);
+    if ($sede === '' || $sede === 'Por definir') {
+        return;
+    }
+    if (!isset($keys[grooflow_normalize_sede_key($sede)])) {
+        throw new RuntimeException('No tienes permiso para registrar extornos de la sede ' . $sede);
+    }
+}
+
+/**
+ * Agrega a $where/$params el filtro de sedes del usuario (listados y KPIs).
+ *
+ * @param list<string> $where
+ * @param list<mixed> $params
+ */
+function grooflow_extornos_scope_sql(PDO $pdo, array &$where, array &$params): void
+{
+    $keys = grooflow_extornos_sede_keys($pdo);
+    if ($keys === null) {
+        return;
+    }
+    // Las sedes se guardan como texto libre: se resuelven contra los valores reales de la tabla.
+    $allowed = [];
+    foreach ($pdo->query('SELECT DISTINCT sede FROM grooflow_extornos')->fetchAll(PDO::FETCH_COLUMN) as $sede) {
+        if (isset($keys[grooflow_normalize_sede_key((string) $sede)])) {
+            $allowed[] = (string) $sede;
+        }
+    }
+    [, $userId] = grooflow_extornos_user();
+    $conds = ['created_by = ?'];
+    $params[] = $userId > 0 ? $userId : -1;
+    if ($allowed !== []) {
+        $conds[] = 'sede IN (' . implode(',', array_fill(0, count($allowed), '?')) . ')';
+        array_push($params, ...$allowed);
+    }
+    $where[] = '(' . implode(' OR ', $conds) . ')';
 }
 
 function grooflow_extornos_str(mixed $v, int $max): ?string
@@ -774,6 +876,9 @@ function grooflow_extornos_find(PDO $pdo, int $id, bool $forUpdate = false): arr
     $row = $stmt->fetch(PDO::FETCH_ASSOC);
     if (!is_array($row)) {
         throw new RuntimeException('Extorno no encontrado');
+    }
+    if (!grooflow_extornos_row_in_scope($pdo, $row)) {
+        throw new RuntimeException('No tienes permiso para ver extornos de esta sede');
     }
 
     return $row;
@@ -1063,6 +1168,7 @@ function grooflow_extornos_create(PDO $pdo, array $in): array
     $plantillaId = (int) ($tpl['id'] ?? 0);
     $submit = !empty($in['submit']);
     $data = grooflow_extornos_parse_payload($in, $tpl, $submit);
+    grooflow_extornos_assert_sede_value($pdo, (string) ($data['sede'] ?? ''));
     $boletaFile = grooflow_extornos_decode_file($in['boletaAdjunto'] ?? null, (string) ($in['boletaAdjuntoNombre'] ?? 'boleta.pdf'), $submit, 'boletaAdjunto');
     [$user, $userId, $userName] = grooflow_extornos_user();
     if (!$submit) {
@@ -1115,6 +1221,7 @@ function grooflow_extornos_update(PDO $pdo, int $id, array $in): array
     $tpl = grooflow_extornos_template($pdo, $plantillaId > 0 ? $plantillaId : null);
     $submit = !empty($in['submit']);
     $data = grooflow_extornos_parse_payload($in, $tpl, $submit);
+    grooflow_extornos_assert_sede_value($pdo, (string) ($data['sede'] ?? ''));
     $boletaFile = grooflow_extornos_decode_file($in['boletaAdjunto'] ?? null, (string) ($in['boletaAdjuntoNombre'] ?? 'boleta.pdf'), false, 'boletaAdjunto');
     [$user, $userId, $userName] = grooflow_extornos_user();
     if (!$submit) {
@@ -1516,11 +1623,24 @@ function grooflow_extornos_delete(PDO $pdo, int $id): void
         if (!$asAuditor && !in_array($estado, ['borrador', 'rechazado', 'anulado'], true)) {
             throw new InvalidArgumentException('Solo se eliminan borradores, rechazados o anulados.');
         }
+        // El historial (grooflow_extornos_historial) se conserva a propósito: es la traza de auditoría.
+        $historial = grooflow_extornos_historial($pdo, $id);
+        $pdo->prepare('
+            INSERT INTO grooflow_extornos_historial
+                (extorno_id, from_estado, to_estado, accion, nota, user_id, user_nombre)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        ')->execute([$id, $estado, 'eliminado', 'eliminar', null, $userId ?: null, mb_substr($userName, 0, 190)]);
         $pdo->prepare('DELETE FROM grooflow_extornos_adjuntos WHERE extorno_id = ?')->execute([$id]);
-        $pdo->prepare('DELETE FROM grooflow_extornos_historial WHERE extorno_id = ?')->execute([$id]);
         $pdo->prepare('DELETE FROM grooflow_extornos_firmas_blob WHERE extorno_id = ?')->execute([$id]);
         $pdo->prepare('DELETE FROM grooflow_extornos WHERE id = ?')->execute([$id]);
-        grooflow_audit_insert($pdo, $user, 'extornos.delete', ['entity' => 'extorno', 'entity_id' => (string) $id]);
+        grooflow_audit_insert($pdo, $user, 'extornos.delete', [
+            'entity' => 'extorno',
+            'entity_id' => (string) $id,
+            'codigo' => $row['codigo'] ?? null,
+            'from' => $estado,
+            'snapshot' => $row,
+            'historial' => $historial,
+        ]);
     });
 }
 
@@ -1530,6 +1650,7 @@ function grooflow_extornos_list(PDO $pdo, array $q): array
     grooflow_extornos_require($pdo, 'ver');
     $where = ['1=1'];
     $params = [];
+    grooflow_extornos_scope_sql($pdo, $where, $params);
     $estado = trim((string) ($q['estado'] ?? ''));
     if ($estado !== '' && in_array($estado, GROOFLOW_EXTORNOS_ESTADOS, true)) {
         $where[] = 'estado = ?';
@@ -1582,6 +1703,7 @@ function grooflow_extornos_stats(PDO $pdo, array $q = []): array
     grooflow_extornos_require($pdo, 'ver');
     $where = ['1=1'];
     $params = [];
+    grooflow_extornos_scope_sql($pdo, $where, $params);
     $sede = trim((string) ($q['sede'] ?? ''));
     if ($sede !== '') {
         $where[] = 'sede = ?';
@@ -1661,6 +1783,7 @@ function grooflow_extornos_adjunto(PDO $pdo, int $adjuntoId): array
     if (!is_array($row)) {
         throw new RuntimeException('Adjunto no encontrado');
     }
+    grooflow_extornos_find($pdo, (int) $row['extorno_id']); // lanza 403 si la sede no es del usuario
 
     return [
         'id' => (string) $row['id'],

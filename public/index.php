@@ -269,6 +269,11 @@ function grooflow_dispatch(PDO $pdo): void
             $mgrModules = array_merge($mgrModules, ['Caja Chica', 'Transacciones', 'Compras', 'Honorarios']);
         }
         grooflow_assert_module($pdo, $mgrModules);
+        // classify y qa usan POST solo para enviar datos: no escriben en BD.
+        $mgrReadOnlyPost = in_array($path, ['/mgr-pnl/classify', '/mgr-pnl/qa'], true);
+        if ($method !== 'GET' && $method !== 'OPTIONS' && ! $mgrReadOnlyPost) {
+            grooflow_assert_module_write($pdo, $mgrModules, $method);
+        }
     }
     if ($path === '/cashback' || str_starts_with($path, '/cashback/')) {
         require_once dirname(__DIR__) . '/lib/grooflow_cashback.php';
@@ -436,8 +441,8 @@ function grooflow_dispatch(PDO $pdo): void
 
     if ($path === '/audit' && $method === 'GET') {
         grooflow_assert_module($pdo, ['Auditoría']);
-        $limit = (int) ($_GET['limit'] ?? 80);
-        api_json_response(['ok' => true, 'rows' => grooflow_audit_list($pdo, $limit)]);
+        // page/pageSize u offset/limit + filtros module/actor/action/from/to (ver grooflow_audit_query).
+        api_json_response(['ok' => true] + grooflow_audit_query($pdo, $_GET));
 
         return;
     }

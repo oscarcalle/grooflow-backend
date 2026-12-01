@@ -597,6 +597,39 @@ function grooflow_assert_module(PDO $pdo, array $modules): void
     throw new RuntimeException('Sin permiso para esta operación');
 }
 
+/**
+ * Como grooflow_assert_module, pero exige una acción de escritura explícita
+ * (según el método HTTP) en al menos uno de los módulos. Tener el módulo solo
+ * con «ver» ya no permite mutar.
+ *
+ * @param list<string> $modules
+ */
+function grooflow_assert_module_write(PDO $pdo, array $modules, string $method): void
+{
+    if (!grooflow_module_write_allowed(grooflow_access_context($pdo), $modules, $method)) {
+        throw new RuntimeException('Sin permiso de escritura para esta operación');
+    }
+}
+
+/** @param list<string> $modules */
+function grooflow_module_write_allowed(array $ctx, array $modules, string $method): bool
+{
+    if (!empty($ctx['admin'])) return true;
+    $method = strtoupper($method);
+    $accepted = match ($method) {
+        'DELETE' => ['eliminar', 'configurar'],
+        'PUT', 'PATCH' => ['editar', 'configurar'],
+        default => ['agregar', 'editar', 'configurar'],
+    };
+    foreach ($modules as $module) {
+        $perms = $ctx['actions'][$module] ?? [];
+        foreach ($accepted as $action) {
+            if (!empty($perms[$action])) return true;
+        }
+    }
+    return false;
+}
+
 function grooflow_row_in_scope(array $ctx, array $row): bool
 {
     if (!empty($ctx['admin']) || !empty($ctx['allSedes'])) return true;

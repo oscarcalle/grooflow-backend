@@ -122,31 +122,36 @@ function grooflow_nomina_can(PDO $pdo, string $action): bool
     return false;
 }
 
-function grooflow_nomina_can_correct(PDO $pdo): bool
+/**
+ * Corregir (editar) o eliminar un caso exige permiso de escritura explícito:
+ * leer Auditoría/RRHH o tener cierto nombre de rol ya no basta para mutar.
+ *
+ * @param 'editar'|'eliminar' $action
+ */
+function grooflow_nomina_can_correct(PDO $pdo, string $action = 'editar'): bool
 {
-    $ctx = grooflow_access_context($pdo);
+    return grooflow_nomina_can_correct_ctx(grooflow_access_context($pdo), $action);
+}
+
+function grooflow_nomina_can_correct_ctx(array $ctx, string $action = 'editar'): bool
+{
     if (!empty($ctx['admin'])) {
         return true;
     }
-    $blob = function_exists('grooflow_petty_cash_identity_blob')
-        ? grooflow_petty_cash_identity_blob($ctx)
-        : '';
-    foreach (['rrhh', 'recursos humanos', 'recurso humano', 'auditor', 'gerencia', 'gerente', 'manager', 'administrador'] as $hint) {
-        if ($blob !== '' && str_contains($blob, $hint)) {
-            return true;
-        }
-    }
-    $perms = is_array($ctx['permissions'] ?? null) ? $ctx['permissions'] : [];
-    if (!empty($perms['Recursos Humanos']) || !empty($perms['Auditoría'])) {
+    $acts = $ctx['actions'] ?? [];
+    $nomina = $acts[GROOFLOW_NOMINA_MODULE] ?? [];
+    if (!empty($nomina[$action]) || !empty($nomina['configurar'])) {
         return true;
     }
-    if (!empty($ctx['actions']['Recursos Humanos']['editar']) || !empty($ctx['actions']['Auditoría']['ver']) || !empty($ctx['actions']['Extornos']['configurar'])) {
+    if (!empty($acts['Recursos Humanos'][$action])) {
+        return true;
+    }
+    if (!empty($acts['Auditoría'][$action])) {
         return true;
     }
 
-    return !empty($ctx['actions'][GROOFLOW_NOMINA_MODULE]['eliminar'])
-        || !empty($ctx['actions'][GROOFLOW_NOMINA_MODULE]['editar'])
-        || !empty($ctx['actions'][GROOFLOW_NOMINA_MODULE]['configurar']);
+    // Auditoría de Extornos genera estos casos y puede corregirlos.
+    return !empty($acts['Extornos']['configurar']);
 }
 
 function grooflow_nomina_require(PDO $pdo, string $action): void
@@ -274,7 +279,7 @@ function grooflow_nomina_capabilities(PDO $pdo): array
         'canApprove' => grooflow_nomina_can($pdo, 'configurar'),
         'canOperate' => grooflow_nomina_can($pdo, 'editar') || grooflow_nomina_can($pdo, 'configurar'),
         'canEdit' => grooflow_nomina_can_correct($pdo),
-        'canDelete' => grooflow_nomina_can_correct($pdo),
+        'canDelete' => grooflow_nomina_can_correct($pdo, 'eliminar'),
         'conceptos' => grooflow_nomina_conceptos_list($pdo),
     ];
 }
@@ -622,7 +627,7 @@ function grooflow_nomina_update(PDO $pdo, int $id, array $in): array
 function grooflow_nomina_delete(PDO $pdo, int $id): void
 {
     grooflow_nomina_ensure_schema($pdo);
-    if (!grooflow_nomina_can_correct($pdo)) {
+    if (!grooflow_nomina_can_correct($pdo, 'eliminar')) {
         throw new RuntimeException('No tienes permiso para eliminar descuentos de nómina');
     }
     grooflow_atomic($pdo, static function () use ($pdo, $id): void {
@@ -1112,7 +1117,9 @@ function grooflow_nomina_dispatch(PDO $pdo, string $path, string $method): bool
             return true;
         }
         if ($path === '/nomina-descuentos' && $method === 'POST') {
-            api_json_response(['ok' => true, 'item' => grooflow_nomina_create($pdo, api_request_json())]);
+            $item = grooflow_nomina_create($pdo, api_request_json());
+            grooflow_audit_safe($pdo, 'nomina.create', 'nomina_caso', $item['id'] ?? null, ['estado' => $item['estado'] ?? null]);
+            api_json_response(['ok' => true, 'item' => $item]);
 
             return true;
         }
@@ -1124,33 +1131,54 @@ function grooflow_nomina_dispatch(PDO $pdo, string $path, string $method): bool
             return true;
         }
         if (preg_match('#^/nomina-descuentos/(\d+)$#', $path, $m) && $method === 'PUT') {
-            api_json_response(['ok' => true, 'item' => grooflow_nomina_update($pdo, (int) $m[1], api_request_json())]);
+            $item = grooflow_nomina_update($pdo, (int) $m[1], api_request_json());
+            grooflow_audit_safe($pdo, 'nomina.update', 'nomina_caso', (int) $m[1], ['estado' => $item['estado'] ?? null]);
+            api_json_response(['ok' => true, 'item' => $item]);
 
             return true;
         }
         if (preg_match('#^/nomina-descuentos/(\d+)$#', $path, $m) && $method === 'DELETE') {
+            $before = null;
+            try {
+                $before = grooflow_nomina_row_to_app($pdo, grooflow_nomina_find($pdo, (int) $m[1]));
+            } catch (Throwable) {
+                // Si no existe, delete() devolverá el error correspondiente.
+            }
             grooflow_nomina_delete($pdo, (int) $m[1]);
+            grooflow_audit_safe($pdo, 'nomina.delete', 'nomina_caso', (int) $m[1], ['snapshot' => $before]);
             api_json_response(['ok' => true]);
 
             return true;
         }
         if (preg_match('#^/nomina-descuentos/(\d+)/transition$#', $path, $m) && $method === 'POST') {
-            api_json_response(['ok' => true, 'item' => grooflow_nomina_transition($pdo, (int) $m[1], api_request_json())]);
+            $body = api_request_json();
+            $item = grooflow_nomina_transition($pdo, (int) $m[1], $body);
+            grooflow_audit_safe($pdo, 'nomina.' . preg_replace('/[^a-z_]/', '', (string) ($body['action'] ?? 'transition')), 'nomina_caso', (int) $m[1], ['estado' => $item['estado'] ?? null]);
+            api_json_response(['ok' => true, 'item' => $item]);
 
             return true;
         }
         if (preg_match('#^/nomina-descuentos/lineas/(\d+)/programar$#', $path, $m) && $method === 'POST') {
-            api_json_response(['ok' => true, 'item' => grooflow_nomina_programar($pdo, (int) $m[1], api_request_json())]);
+            $body = api_request_json();
+            $item = grooflow_nomina_programar($pdo, (int) $m[1], $body);
+            grooflow_audit_safe($pdo, 'nomina.programar', 'nomina_linea', (int) $m[1], ['input' => $body]);
+            api_json_response(['ok' => true, 'item' => $item]);
 
             return true;
         }
         if (preg_match('#^/nomina-descuentos/lineas/(\d+)/liquidar$#', $path, $m) && $method === 'POST') {
-            api_json_response(['ok' => true, 'item' => grooflow_nomina_liquidar($pdo, (int) $m[1], api_request_json())]);
+            $body = api_request_json();
+            $item = grooflow_nomina_liquidar($pdo, (int) $m[1], $body);
+            grooflow_audit_safe($pdo, 'nomina.liquidar', 'nomina_linea', (int) $m[1], ['input' => $body]);
+            api_json_response(['ok' => true, 'item' => $item]);
 
             return true;
         }
         if (preg_match('#^/nomina-descuentos/cuotas/(\d+)/marcar$#', $path, $m) && $method === 'POST') {
-            api_json_response(['ok' => true, 'item' => grooflow_nomina_marcar($pdo, (int) $m[1], api_request_json())]);
+            $body = api_request_json();
+            $item = grooflow_nomina_marcar($pdo, (int) $m[1], $body);
+            grooflow_audit_safe($pdo, 'nomina.cuota_marcar', 'nomina_cuota', (int) $m[1], ['input' => $body]);
+            api_json_response(['ok' => true, 'item' => $item]);
 
             return true;
         }
