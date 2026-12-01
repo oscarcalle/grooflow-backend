@@ -167,6 +167,23 @@ function grooflow_firmas_decode_data_url(string $dataUrl, int $max, array $allow
     if (strlen($bin) > $max) {
         throw new InvalidArgumentException('El archivo supera el tamaño permitido');
     }
+    if ($mime === 'application/pdf') {
+        if (!str_starts_with(ltrim($bin), '%PDF-')) {
+            throw new InvalidArgumentException('El archivo no es un PDF válido');
+        }
+    } elseif (str_starts_with($mime, 'image/')) {
+        $info = @getimagesizefromstring($bin);
+        $detected = is_array($info) ? strtolower((string) ($info['mime'] ?? '')) : '';
+        if ($detected === '' || !in_array($detected, $allowedMime, true)) {
+            throw new InvalidArgumentException('El contenido no coincide con una imagen permitida');
+        }
+    } elseif (class_exists('finfo')) {
+        $finfo = new finfo(FILEINFO_MIME_TYPE);
+        $detected = strtolower((string) $finfo->buffer($bin));
+        if ($detected === '' || !in_array($detected, $allowedMime, true)) {
+            throw new InvalidArgumentException('El contenido real del archivo no está permitido');
+        }
+    }
 
     return $bin;
 }
@@ -521,7 +538,7 @@ function grooflow_firmas_doc_one(PDO $pdo, string $id): array
     return $item;
 }
 
-function grooflow_firmas_delete(PDO $pdo, string $id): void
+function grooflow_firmas_doc_delete(PDO $pdo, string $id): void
 {
     grooflow_firmas_require($pdo, 'eliminar');
     $row = grooflow_firmas_find($pdo, $id);
@@ -538,6 +555,8 @@ function grooflow_firmas_send_file(PDO $pdo, string $id): void
     $mime = (string) $row['mime'];
     $name = (string) $row['nombre_archivo'];
     header('Content-Type: ' . $mime);
+    header('X-Content-Type-Options: nosniff');
+    header("Content-Security-Policy: default-src 'none'; sandbox");
     header('Content-Disposition: inline; filename="' . rawurlencode($name) . '"');
     header('Content-Length: ' . strlen((string) $row['archivo']));
     echo $row['archivo'];
@@ -655,40 +674,64 @@ function grooflow_firmas_dispatch(PDO $pdo, string $path, string $method): void
         if ($path === '/firmas/capabilities' && $method === 'GET') {
             grooflow_firmas_require($pdo, 'ver');
             api_json_response(['ok' => true] + grooflow_firmas_capabilities($pdo));
+
+            return;
         }
         if ($path === '/firmas/banco' && $method === 'GET') {
             api_json_response(['ok' => true, 'items' => grooflow_firmas_banco_list($pdo)]);
+
+            return;
         }
         if ($path === '/firmas/banco/mia' && $method === 'GET') {
             api_json_response(['ok' => true, 'item' => grooflow_firmas_banco_mia($pdo)]);
+
+            return;
         }
         if ($path === '/firmas/banco/mia' && $method === 'PUT') {
             api_json_response(['ok' => true, 'item' => grooflow_firmas_banco_save($pdo, api_request_json())]);
+
+            return;
         }
         if ($path === '/firmas/documentos' && $method === 'GET') {
             api_json_response(['ok' => true, 'items' => grooflow_firmas_doc_list($pdo)]);
+
+            return;
         }
         if ($path === '/firmas/documentos' && $method === 'POST') {
             api_json_response(['ok' => true, 'item' => grooflow_firmas_doc_create($pdo, api_request_json())]);
+
+            return;
         }
         if (preg_match('#^/firmas/documentos/([A-Za-z0-9-]+)$#', $path, $m) && $method === 'GET') {
             api_json_response(['ok' => true, 'item' => grooflow_firmas_doc_one($pdo, $m[1])]);
+
+            return;
         }
         if (preg_match('#^/firmas/documentos/([A-Za-z0-9-]+)/archivo$#', $path, $m) && $method === 'GET') {
             grooflow_firmas_send_file($pdo, $m[1]);
+
+            return;
         }
         if (preg_match('#^/firmas/documentos/([A-Za-z0-9-]+)/constancia$#', $path, $m) && $method === 'GET') {
             grooflow_firmas_send_constancia($pdo, $m[1]);
+
+            return;
         }
         if (preg_match('#^/firmas/documentos/([A-Za-z0-9-]+)/firmar$#', $path, $m) && $method === 'POST') {
             api_json_response(['ok' => true, 'item' => grooflow_firmas_act($pdo, $m[1], 'firmado', api_request_json())]);
+
+            return;
         }
         if (preg_match('#^/firmas/documentos/([A-Za-z0-9-]+)/rechazar$#', $path, $m) && $method === 'POST') {
             api_json_response(['ok' => true, 'item' => grooflow_firmas_act($pdo, $m[1], 'rechazado', api_request_json())]);
+
+            return;
         }
         if (preg_match('#^/firmas/documentos/([A-Za-z0-9-]+)$#', $path, $m) && $method === 'DELETE') {
-            grooflow_firmas_delete($pdo, $m[1]);
+            grooflow_firmas_doc_delete($pdo, $m[1]);
             api_json_response(['ok' => true]);
+
+            return;
         }
         api_json_response(['ok' => false, 'error' => 'Ruta de firmas no encontrada'], 404);
     } catch (InvalidArgumentException $e) {

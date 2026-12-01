@@ -215,11 +215,11 @@ function grooflow_asistencia_compose_settings(PDO $pdo): array
             'apiToken' => '',
             'enabled' => false,
             'autoRefreshEnabled' => false,
-            'autoRefreshIntervalMinutes' => 30,
+            'autoRefreshIntervalMinutes' => 15,
             'autoRefreshWindowStart' => '06:00',
             'autoRefreshWindowEnd' => '22:00',
             'marcacionesPipelineEnabled' => true,
-            'marcacionesPipelineIntervalMinutes' => 30,
+            'marcacionesPipelineIntervalMinutes' => 15,
         ],
         'requirements' => [],
         'staff' => [],
@@ -549,6 +549,45 @@ function grooflow_asistencia_get_settings(PDO $pdo): ?array
 function grooflow_asistencia_set_settings(PDO $pdo, array $settings): void
 {
     grooflow_asistencia_ensure_schema($pdo);
+
+    // Nunca pisar token Buk real con vacío / máscara (********).
+    require_once __DIR__ . '/grooflow_proxy.php';
+    $incomingBuk = isset($settings['buk']) && is_array($settings['buk']) ? $settings['buk'] : [];
+    $incomingTok = grooflow_normalize_buk_token((string) ($incomingBuk['apiToken'] ?? ''));
+    if ($incomingTok === '' || grooflow_buk_token_is_redacted($incomingTok)) {
+        $prevTok = '';
+        try {
+            $metaStmt = $pdo->query("SELECT buk_json FROM grooflow_asistencia_meta WHERE id = 'default' LIMIT 1");
+            $metaRaw = $metaStmt ? $metaStmt->fetchColumn() : false;
+            if (is_string($metaRaw) && $metaRaw !== '') {
+                $metaBuk = grooflow_json_decode($metaRaw);
+                if (is_array($metaBuk)) {
+                    $prevTok = grooflow_normalize_buk_token((string) ($metaBuk['apiToken'] ?? ''));
+                }
+            }
+        } catch (Throwable $e) {
+            $prevTok = '';
+        }
+        if ($prevTok === '' || grooflow_buk_token_is_redacted($prevTok)) {
+            $kvStmt = $pdo->prepare('SELECT value FROM grooflow_kv WHERE k = ? LIMIT 1');
+            $kvStmt->execute(['settings:asistencia']);
+            $kvRaw = $kvStmt->fetchColumn();
+            if (is_string($kvRaw) && $kvRaw !== '') {
+                $kvBlob = grooflow_json_decode($kvRaw);
+                if (is_array($kvBlob) && is_array($kvBlob['buk'] ?? null)) {
+                    $prevTok = grooflow_normalize_buk_token((string) ($kvBlob['buk']['apiToken'] ?? ''));
+                }
+            }
+        }
+        if ($prevTok !== '' && ! grooflow_buk_token_is_redacted($prevTok)) {
+            $incomingBuk['apiToken'] = $prevTok;
+            $settings['buk'] = $incomingBuk;
+        } else {
+            unset($incomingBuk['apiToken']);
+            $settings['buk'] = $incomingBuk;
+        }
+    }
+
     grooflow_asistencia_sync_settings_tables($pdo, $settings);
 
     $stmt = $pdo->prepare('

@@ -157,6 +157,18 @@ function grooflow_merge_keep_secrets(mixed $existing, mixed $incoming): mixed
             $out[$k] = $existing[$k];
         }
     }
+    // Si el cliente omite un secreto (p. ej. no reenvía apiToken), conservar el del servidor.
+    foreach ($existing as $k => $v) {
+        if (array_key_exists($k, $out)) {
+            continue;
+        }
+        if (is_array($v)) {
+            continue;
+        }
+        if (grooflow_field_looks_secret((string) $k) && is_string($v) && $v !== '') {
+            $out[$k] = $v;
+        }
+    }
 
     return $out;
 }
@@ -183,13 +195,14 @@ function grooflow_prepare_kv_write(PDO $pdo, string $key, mixed $value): mixed
         return $value;
     }
     if ($key === 'settings:asistencia') {
-        // Gerentes/encargados pueden guardar staff/sede; el token Buk se preserva si llega redactado.
+        // Gerentes/encargados pueden guardar staff/sede; el token Buk se preserva si llega redactado/vacío.
         return grooflow_merge_keep_secrets(grooflow_kv_get($pdo, $key), $value);
     }
     if (in_array($key, ['data:asistencia-snapshots', 'data:asistencia-operational'], true)) {
         return $value;
     }
-    if ($key === 'settings:system' && ! grooflow_caller_is_admin($pdo)) {
+    if ($key === 'settings:system') {
+        // Buk.pe y demás secretos: no pisar con ******** / vacío al guardar otros campos.
         return grooflow_merge_keep_secrets(grooflow_kv_get($pdo, $key), $value);
     }
 

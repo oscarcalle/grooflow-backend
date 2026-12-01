@@ -6,6 +6,11 @@
  */
 declare(strict_types=1);
 
+if (PHP_SAPI !== 'cli') {
+    http_response_code(403);
+    exit("Solo ejecución CLI\n");
+}
+
 $roots = [
     dirname(__DIR__, 2),
     dirname(__DIR__, 3),

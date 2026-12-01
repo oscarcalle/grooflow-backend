@@ -289,13 +289,19 @@ function grooflow_lists_delete(PDO $pdo, string $name, array $ids, bool $allMatc
     if ($ids === []) {
         return ['deleted' => 0];
     }
-    $placeholders = implode(',', array_fill(0, count($ids), '?'));
-    $stmt = $pdo->prepare("DELETE FROM `{$table}` WHERE id IN ({$placeholders})");
-    $stmt->execute($ids);
-    $deleted = $stmt->rowCount();
-    grooflow_kv_set($pdo, grooflow_collection_kv_key($name), grooflow_table_list($pdo, $table));
+    $kvKey = grooflow_collection_kv_key($name);
+    require_once __DIR__ . '/grooflow_resource_store.php';
 
-    return ['deleted' => $deleted];
+    return grooflow_atomic($pdo, static function () use ($pdo, $table, $kvKey, $ids): array {
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $pdo->prepare("DELETE FROM `{$table}` WHERE id IN ({$placeholders})");
+        $stmt->execute($ids);
+        $deleted = $stmt->rowCount();
+        // Sincronizar grooflow_kv atómicamente dentro del mismo lock/TX que el DELETE.
+        grooflow_kv_set($pdo, $kvKey, grooflow_table_list($pdo, $table));
+
+        return ['deleted' => $deleted];
+    }, 'kv:' . $kvKey);
 }
 
 function grooflow_filter_list(array $items, array $query): array

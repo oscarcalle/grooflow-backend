@@ -18,10 +18,8 @@ function grooflow_cors_allowed_origins(): array
         'http://127.0.0.1:4173',
         'https://gestionveterinariagroomers.com',
         'https://www.gestionveterinariagroomers.com',
-        'http://gestionveterinariagroomers.com',
-        'http://www.gestionveterinariagroomers.com',
         'https://grooflow.vercel.app',
-        'https://*.vercel.app',
+        'https://grooflow-*.vercel.app',
     ];
 
     return array_values(array_unique(array_merge($defaults, $fromEnv)));
@@ -67,7 +65,7 @@ function grooflow_cors_headers(): void
     }
 
     header('Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    header('Access-Control-Allow-Headers: Authorization, Content-Type, Accept, X-Groomers-Client');
+    header('Access-Control-Allow-Headers: Authorization, X-Authorization, Content-Type, Accept, X-Groomers-Client');
     header('Access-Control-Max-Age: 86400');
     header('Vary: Origin');
 }

@@ -105,6 +105,7 @@ function grooflow_menu_default_icon_color(string $moduloKey): string
         'Descuentos Clínica' => 'text-teal-400 group-hover/btn:text-teal-300',
         'Postgrados' => 'text-violet-400 group-hover/btn:text-violet-300',
         'Extornos' => 'text-rose-400 group-hover/btn:text-rose-300',
+        'Préstamos' => 'text-lime-400 group-hover/btn:text-lime-300',
         'Descuentos Nómina' => 'text-amber-400 group-hover/btn:text-amber-300',
         'Directorio Telefónico' => 'text-sky-400 group-hover/btn:text-sky-300',
         'Banco de Firmas' => 'text-sky-400 group-hover/btn:text-sky-300',
@@ -134,6 +135,7 @@ function grooflow_menu_default_leaves(): array
         ['section' => 'Finanzas', 'label' => 'Honorarios', 'ruta' => '/honorarios', 'modulo_key' => 'Honorarios', 'icono' => 'fa-file-invoice-dollar'],
         ['section' => 'Finanzas', 'label' => 'Cashback', 'ruta' => '/cashback', 'modulo_key' => 'Cashback', 'icono' => 'fa-hand-holding-dollar'],
         ['section' => 'Finanzas', 'label' => 'Extornos', 'ruta' => '/extornos', 'modulo_key' => 'Extornos', 'icono' => 'fa-money-bill-transfer'],
+        ['section' => 'Finanzas', 'label' => 'Préstamos', 'ruta' => '/prestamos', 'modulo_key' => 'Préstamos', 'icono' => 'fa-file-invoice-dollar'],
         ['section' => 'Gestión', 'label' => 'Descuentos Clínica', 'ruta' => '/descuentos-clinica', 'modulo_key' => 'Descuentos Clínica', 'icono' => 'fa-percent'],
         ['section' => 'Gestión', 'label' => 'Postgrados', 'ruta' => '/postgrados', 'modulo_key' => 'Postgrados', 'icono' => 'fa-graduation-cap'],
         ['section' => 'Gestión', 'label' => 'Proveedores', 'ruta' => '/proveedores', 'modulo_key' => 'Proveedores', 'icono' => 'fa-truck'],
@@ -252,6 +254,49 @@ function grooflow_menu_sync_catalog(PDO $pdo): void
     grooflow_menu_assign_full_access_niveles($pdo);
     grooflow_menu_grant_nomina_descuentos($pdo);
     grooflow_menu_grant_banco_firmas($pdo);
+    grooflow_menu_grant_prestamos($pdo);
+}
+
+function grooflow_menu_grant_prestamos(PDO $pdo): void
+{
+    if (!grooflow_nivel_menu_table_exists($pdo)) {
+        return;
+    }
+    grooflow_menu_permissions_ensure_schema($pdo);
+    $menuId = (int) $pdo->query("SELECT id FROM grooflow_menu_opciones WHERE modulo_key = 'Préstamos' LIMIT 1")->fetchColumn();
+    if ($menuId <= 0) {
+        return;
+    }
+    $full = $pdo->query("
+        SELECT DISTINCT nm.nivel_id
+        FROM grooflow_nivel_menu nm
+        JOIN grooflow_menu_opciones m ON m.id = nm.menu_id
+        WHERE nm.estado = 'activo' AND (
+            nm.nivel_id IN (1, 2)
+            OR (m.modulo_key = 'Tesorería' AND nm.permiso_ver = 1)
+            OR (m.modulo_key = 'Extornos' AND nm.permiso_configurar = 1)
+        )
+    ")->fetchAll(PDO::FETCH_COLUMN) ?: [];
+    $insert = $pdo->prepare('
+        INSERT INTO grooflow_nivel_menu (
+            nivel_id, menu_id, permiso_ver, permiso_agregar, permiso_editar, permiso_eliminar, permiso_exportar, permiso_configurar, estado
+        ) VALUES (?, ?, 1, 1, 1, 1, 1, 1, \'activo\')
+        ON DUPLICATE KEY UPDATE estado = \'activo\',
+            permiso_ver = 1,
+            permiso_agregar = GREATEST(permiso_agregar, 1),
+            permiso_editar = GREATEST(permiso_editar, 1),
+            permiso_eliminar = GREATEST(permiso_eliminar, 1),
+            permiso_exportar = 1,
+            permiso_configurar = GREATEST(permiso_configurar, 1)
+    ');
+    $seen = [];
+    foreach (array_map('intval', $full) as $nivelId) {
+        if ($nivelId <= 0 || isset($seen[$nivelId])) {
+            continue;
+        }
+        $seen[$nivelId] = true;
+        $insert->execute([$nivelId, $menuId]);
+    }
 }
 
 function grooflow_menu_grant_nomina_descuentos(PDO $pdo): void

@@ -180,8 +180,8 @@ function grooflow_asistencia_marcaciones_pipeline_if_due(PDO $pdo, array $option
         return ['ran' => false, 'reason' => 'missing_token'];
     }
 
-    $interval = (int) ($buk['marcacionesPipelineIntervalMinutes'] ?? 30);
-    $interval = max(10, min(24 * 60, $interval > 0 ? $interval : 30));
+    $interval = (int) ($buk['marcacionesPipelineIntervalMinutes'] ?? 15);
+    $interval = max(10, min(24 * 60, $interval > 0 ? $interval : 15));
     $lastAt = trim((string) ($buk['lastMarcacionesPipelineAt'] ?? ''));
     $force = ! empty($options['force']);
 
@@ -427,7 +427,8 @@ function grooflow_pipelines_health(PDO $pdo): array
 
     $ok = ! in_array('rrhh_sync_failed', $issues, true)
         && ! in_array('marcaciones_failed', $issues, true)
-        && ! in_array('never_synced_rrhh', $issues, true);
+        && ! in_array('never_synced_rrhh', $issues, true)
+        && ! in_array('marcaciones_stale', $issues, true);
 
     $summaryParts = [];
     if ($lastSyncAt !== '') {

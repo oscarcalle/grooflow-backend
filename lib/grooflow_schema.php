@@ -65,6 +65,33 @@ function grooflow_ensure_payload_table(PDO $pdo, string $table): void
     ");
 }
 
+function grooflow_schema_cache_marker(PDO $pdo): ?string
+{
+    if (defined('GROOFLOW_DISABLE_SCHEMA_CACHE') && GROOFLOW_DISABLE_SCHEMA_CACHE) {
+        return null;
+    }
+    $files = [
+        __FILE__,
+        __DIR__ . '/grooflow_menu.php',
+        __DIR__ . '/grooflow_asistencia.php',
+        __DIR__ . '/grooflow_rrhh.php',
+        __DIR__ . '/grooflow_cost_centers.php',
+    ];
+    $parts = [];
+    foreach ($files as $f) {
+        $parts[] = basename($f) . ':' . (is_file($f) ? (string) @filemtime($f) . ':' . (string) @filesize($f) : '0');
+    }
+    try {
+        $dbName = (string) ($pdo->query('SELECT DATABASE()')->fetchColumn() ?: 'default');
+    } catch (Throwable $e) {
+        return null;
+    }
+    $hash = substr(sha1($dbName . '|' . implode('|', $parts)), 0, 16);
+    $dir = rtrim(sys_get_temp_dir(), '/\\');
+
+    return $dir !== '' ? $dir . '/grooflow_schema_v2_' . $hash . '.flag' : null;
+}
+
 function grooflow_ensure_schema(PDO $pdo): void
 {
     static $done = false;
@@ -73,6 +100,12 @@ function grooflow_ensure_schema(PDO $pdo): void
     }
     // No ejecutar DDL dentro de una TX (MySQL hace commit implícito).
     if ($pdo->inTransaction()) {
+        return;
+    }
+    $marker = grooflow_schema_cache_marker($pdo);
+    if ($marker !== null && is_file($marker)) {
+        $done = true;
+
         return;
     }
     $done = true;
@@ -146,6 +179,20 @@ function grooflow_ensure_schema(PDO $pdo): void
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     ");
 
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS grooflow_kv_snapshots (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            k VARCHAR(190) NOT NULL,
+            usuario_id INT UNSIGNED NULL,
+            before_count INT UNSIGNED NOT NULL DEFAULT 0,
+            after_count INT UNSIGNED NOT NULL DEFAULT 0,
+            snapshot LONGTEXT NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (id),
+            KEY idx_grooflow_kv_snap_k_id (k, id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    ");
+
     foreach (array_unique(array_values(grooflow_collection_tables())) as $table) {
         grooflow_ensure_payload_table($pdo, $table);
     }
@@ -166,6 +213,10 @@ function grooflow_ensure_schema(PDO $pdo): void
 
     require_once __DIR__ . '/grooflow_menu.php';
     grooflow_menu_ensure_seed($pdo);
+
+    if ($marker !== null) {
+        @file_put_contents($marker, gmdate('c'));
+    }
 }
 
 function grooflow_seed_roles(PDO $pdo): void

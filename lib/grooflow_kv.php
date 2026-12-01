@@ -38,43 +38,20 @@ function grooflow_kv_get(PDO $pdo, string $key): mixed
 
     $table = grooflow_kv_array_tables()[$key] ?? null;
     if ($table !== null) {
-        $items = grooflow_table_list($pdo, $table);
+        // Fuente de verdad única: `grooflow_kv` (evita resurrección de borrados por
+        // merge ciego tabla+blob y reduce a la mitad las consultas SQL en bootstrap/polling).
+        // Solo cae a la tabla relacional si aún no existe fila en `grooflow_kv`.
         $stmt = $pdo->prepare('SELECT value FROM grooflow_kv WHERE k = ? LIMIT 1');
         $stmt->execute([$key]);
         $raw = $stmt->fetchColumn();
-        $fromKv = null;
         if ($raw !== false && $raw !== null) {
             $decoded = grooflow_json_decode(is_string($raw) ? $raw : (string) $raw);
             if (is_array($decoded)) {
-                $fromKv = $decoded;
+                return $decoded;
             }
         }
-        // Fusionar tabla + blob por id (evita pérdida si una capa quedó parcial).
-        if ($items !== [] || (is_array($fromKv) && $fromKv !== [])) {
-            $map = [];
-            if (is_array($fromKv)) {
-                foreach ($fromKv as $it) {
-                    if (! is_array($it)) {
-                        continue;
-                    }
-                    $id = trim((string) ($it['id'] ?? ''));
-                    if ($id !== '') {
-                        $map[$id] = $it;
-                    }
-                }
-            }
-            foreach ($items as $it) {
-                if (! is_array($it)) {
-                    continue;
-                }
-                $id = trim((string) ($it['id'] ?? ''));
-                if ($id !== '') {
-                    $map[$id] = $it;
-                }
-            }
 
-            return array_values($map);
-        }
+        return grooflow_table_list($pdo, $table);
     }
 
     $stmt = $pdo->prepare('SELECT value FROM grooflow_kv WHERE k = ? LIMIT 1');
@@ -134,20 +111,35 @@ function grooflow_kv_set(PDO $pdo, string $key, mixed $value): void
     }
 
     $table = grooflow_kv_array_tables()[$key] ?? null;
-    if ($table !== null && is_array($value)) {
-        if ($value === []) {
-            $safe = str_replace('`', '', $table);
-            $pdo->exec('DELETE FROM `' . $safe . '`');
-        } else {
-            grooflow_table_replace($pdo, $table, $value);
+    $started = false;
+    try {
+        if ($table !== null && ! $pdo->inTransaction()) {
+            $pdo->beginTransaction();
+            $started = true;
         }
-    }
+        if ($table !== null && is_array($value)) {
+            if ($value === []) {
+                $safe = str_replace('`', '', $table);
+                $pdo->exec('DELETE FROM `' . $safe . '`');
+            } else {
+                grooflow_table_replace($pdo, $table, $value);
+            }
+        }
 
-    $stmt = $pdo->prepare('
-        INSERT INTO grooflow_kv (k, value) VALUES (?, ?)
-        ON DUPLICATE KEY UPDATE value = VALUES(value)
-    ');
-    $stmt->execute([$key, grooflow_json_encode($value)]);
+        $stmt = $pdo->prepare('
+            INSERT INTO grooflow_kv (k, value) VALUES (?, ?)
+            ON DUPLICATE KEY UPDATE value = VALUES(value)
+        ');
+        $stmt->execute([$key, grooflow_json_encode($value)]);
+        if ($started && $pdo->inTransaction()) {
+            $pdo->commit();
+        }
+    } catch (Throwable $e) {
+        if ($started && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
+    }
 }
 
 function grooflow_kv_delete(PDO $pdo, string $key): void
@@ -157,10 +149,25 @@ function grooflow_kv_delete(PDO $pdo, string $key): void
     if (in_array($key, ['data:users', 'data:roles'], true)) {
         return;
     }
-    $pdo->prepare('DELETE FROM grooflow_kv WHERE k = ?')->execute([$key]);
     $table = grooflow_kv_array_tables()[$key] ?? null;
-    if ($table !== null) {
-        $pdo->exec('DELETE FROM `' . str_replace('`', '', $table) . '`');
+    $started = false;
+    try {
+        if ($table !== null && ! $pdo->inTransaction()) {
+            $pdo->beginTransaction();
+            $started = true;
+        }
+        $pdo->prepare('DELETE FROM grooflow_kv WHERE k = ?')->execute([$key]);
+        if ($table !== null) {
+            $pdo->exec('DELETE FROM `' . str_replace('`', '', $table) . '`');
+        }
+        if ($started && $pdo->inTransaction()) {
+            $pdo->commit();
+        }
+    } catch (Throwable $e) {
+        if ($started && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
     }
 }
 
@@ -219,6 +226,7 @@ function grooflow_table_replace(PDO $pdo, string $table, array $items): void
             $stmt->execute([$id, grooflow_json_encode($item), $location !== '' ? $location : null, $usuarioId]);
         }
         if ($keep === []) {
+            $pdo->exec('DELETE FROM `' . $table . '`');
             if ($started) {
                 $pdo->commit();
             }
@@ -291,6 +299,7 @@ function grooflow_kv_bootstrap_keys(): array
         'data:requests',
         'data:pettyCash',
         'data:pettyCashMeta',
+        'data:pettyCashPrintCounters',
         'data:sedes',
         'data:users',
         'data:roles',

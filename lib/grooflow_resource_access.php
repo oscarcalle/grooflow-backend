@@ -7,11 +7,16 @@ function grooflow_resource_modules(string $key, bool $write = false): array
 {
     return match ($key) {
         'data:transactions' => $write ? ['Transacciones'] : ['Transacciones', 'Dashboard', 'Analítica', 'Flujo de Caja', 'Estado de Resultados', 'Reportes'],
-        'data:providers' => ['Proveedores', 'Compras', 'Honorarios', 'Tesorería'],
+        // Lectura: Caja Chica necesita el catálogo para validar RUC/DNI al registrar gastos.
+        // Escritura: sigue limitada a módulos que administran el directorio.
+        'data:providers' => $write
+            ? ['Proveedores', 'Compras', 'Honorarios', 'Tesorería']
+            : ['Proveedores', 'Compras', 'Honorarios', 'Tesorería', 'Caja Chica'],
         'data:products' => ['Productos', 'Compras'],
+        'data:supplierProducts' => ['Productos', 'Compras', 'Proveedores'],
         'data:requests', 'data:requisitions' => ['Compras'],
         'data:invoices' => ['Cuentas por Pagar', 'Tesorería'],
-        'data:pettyCash', 'data:pettyCashMeta' => ['Caja Chica'],
+        'data:pettyCash', 'data:pettyCashMeta', 'data:pettyCashPrintCounters' => ['Caja Chica'],
         'data:feeReceipts' => ['Honorarios', 'Tesorería'],
         'data:fleet' => ['Gestión Vehicular'],
         'data:inventory' => ['Gestión de Inventario'],
@@ -22,6 +27,7 @@ function grooflow_resource_modules(string $key, bool $write = false): array
         'settings:turnos' => ['Turnos'],
         'settings:accidentes-trabajo' => ['Accidentes de Trabajo'],
         'settings:entrega-uniformes' => ['Entrega de Uniformes'],
+        'settings:marketing-eventos' => ['Marketing Eventos'],
         'data:treasuryUsdBalance', 'data:treasuryInvoices', 'data:treasuryBankBalance', 'data:treasuryPaidHistory', 'data:treasurySubscriptions', 'data:treasuryBankMovements' => ['Tesorería'],
         'data:monthlyClosures' => ['Reportes'],
         // Escritura no-admin: solo Contabilidad (bloque accounting). Admin bypasea antes.
@@ -205,9 +211,17 @@ function grooflow_assert_petty_cash_write(array $ctx, array $before, array $afte
             !$canAudit
             && is_array($prev)
             && in_array($prevStatus, ['approved', 'rejected'], true)
-            && $nextStatus !== $prevStatus
         ) {
-            throw new RuntimeException('Sin permiso para alterar un movimiento ya auditado');
+            $lockedFields = [
+                'status', 'amount', 'type', 'date', 'description',
+                'voucherNumber', 'voucherType', 'provider', 'providerRuc',
+                'category', 'accountingAccount', 'costCenterId', 'weekNumber', 'currency',
+            ];
+            foreach ($lockedFields as $lf) {
+                if (($prev[$lf] ?? null) != ($row[$lf] ?? null)) {
+                    throw new RuntimeException('Sin permiso para alterar un movimiento ya auditado');
+                }
+            }
         }
     }
 }
@@ -283,6 +297,28 @@ function grooflow_petty_cash_closure_index(array $closures): array
  */
 function grooflow_assert_petty_cash_meta_write(array $ctx, array $before, array $after): void
 {
+    $canAudit = grooflow_petty_cash_can_audit($ctx);
+    if (!$canAudit) {
+        $beforeDeliveries = isset($before['fundDeliveries']) && is_array($before['fundDeliveries'])
+            ? $before['fundDeliveries']
+            : [];
+        $afterDeliveries = isset($after['fundDeliveries']) && is_array($after['fundDeliveries'])
+            ? $after['fundDeliveries']
+            : [];
+        if ($beforeDeliveries != $afterDeliveries) {
+            throw new RuntimeException('Sin permiso para modificar entregas de fondo de caja chica');
+        }
+        $beforePre = isset($before['weekPreClosures']) && is_array($before['weekPreClosures'])
+            ? $before['weekPreClosures']
+            : [];
+        $afterPre = isset($after['weekPreClosures']) && is_array($after['weekPreClosures'])
+            ? $after['weekPreClosures']
+            : [];
+        if (count($afterPre) < count($beforePre)) {
+            throw new RuntimeException('Sin permiso para eliminar pre-cierres de caja chica');
+        }
+    }
+
     $beforeClosures = isset($before['weekClosures']) && is_array($before['weekClosures'])
         ? $before['weekClosures']
         : [];
@@ -449,6 +485,40 @@ function grooflow_assert_petty_cash_not_in_closed_week(
     }
 }
 
+/**
+ * Une correlativos de recibo/planilla de caja chica.
+ * Conserva series no vacías del incoming y nunca reduce el siguiente número.
+ *
+ * @param array<string, mixed> $existing
+ * @param array<string, mixed> $incoming
+ * @return array{simpleReceiptSerie: string, simpleReceiptNext: int, mobilitySerie: string, mobilityNext: int}
+ */
+function grooflow_merge_petty_cash_print_counters(array $existing, array $incoming): array
+{
+    $serie = static function (array $a, array $b, string $key, string $fallback): string {
+        $next = trim((string) ($b[$key] ?? ''));
+        if ($next !== '') {
+            return $next;
+        }
+        $prev = trim((string) ($a[$key] ?? ''));
+
+        return $prev !== '' ? $prev : $fallback;
+    };
+    $nextNum = static function (array $a, array $b, string $key): int {
+        $prev = (int) ($a[$key] ?? 1);
+        $curr = (int) ($b[$key] ?? 1);
+
+        return max(1, $prev, $curr);
+    };
+
+    return [
+        'simpleReceiptSerie' => $serie($existing, $incoming, 'simpleReceiptSerie', 'RCC'),
+        'simpleReceiptNext' => $nextNum($existing, $incoming, 'simpleReceiptNext'),
+        'mobilitySerie' => $serie($existing, $incoming, 'mobilitySerie', 'MOV'),
+        'mobilityNext' => $nextNum($existing, $incoming, 'mobilityNext'),
+    ];
+}
+
 function grooflow_resource_allowed(array $ctx, string $key, bool $write = false): bool
 {
     if (!empty($ctx['admin'])) return true;
@@ -559,6 +629,7 @@ function grooflow_project_resource(array $ctx, string $key, mixed $value): mixed
         'data:providers',
         'data:products',
         'data:chartOfAccounts',
+        'data:pettyCashPrintCounters',
         'settings:config',
         'settings:system',
         'settings:asistencia',

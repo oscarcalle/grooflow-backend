@@ -18,6 +18,7 @@ function grooflow_proxy_fetch(string $url, array $headers, int $timeoutSec = 45)
         CURLOPT_HTTPHEADER => $headers,
         CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
         CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
         CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
     ]);
@@ -84,7 +85,12 @@ function grooflow_assert_veterinari_url(string $url): void
 {
     $parts = grooflow_assert_https_public_url($url);
     $host = strtolower((string) $parts['host']);
-    if (! str_contains($host, 'veterinari') && ! str_ends_with($host, 'azurewebsites.net')) {
+    $allowed = $host === 'api.veterinari.com'
+        || str_ends_with($host, '.veterinari.com')
+        || $host === 'gestionveterinariagroomers.com'
+        || str_ends_with($host, '.gestionveterinariagroomers.com')
+        || str_ends_with($host, '.azurewebsites.net');
+    if (!$allowed) {
         throw new InvalidArgumentException('URL de destino no permitida.');
     }
 }
@@ -503,11 +509,18 @@ function grooflow_buk_fetch_registro_obra(
  */
 function grooflow_buk_merge_empresa_registro(array $empresa, array $registro): array
 {
+    if (! function_exists('grooflow_asistencia_buk_rut_body')) {
+        require_once __DIR__ . '/grooflow_asistencia.php';
+    }
     $byKey = [];
     $keyOf = static function (array $r): string {
-        $rut = preg_replace('/\D+/', '', (string) ($r['rut_trabajador'] ?? ''));
+        // Misma clave que FE (asistenciaRutMatchKey + dia dd/MM/yyyy).
+        $rut = grooflow_asistencia_buk_rut_body((string) ($r['rut_trabajador'] ?? ''));
+        $dia = function_exists('grooflow_asistencia_buk_dia_dmy')
+            ? (string) (grooflow_asistencia_buk_dia_dmy($r) ?? trim((string) ($r['dia_entrada'] ?? '')))
+            : trim((string) ($r['dia_entrada'] ?? ''));
 
-        return $rut . '|' . trim((string) ($r['dia_entrada'] ?? ''));
+        return $rut . '|' . $dia;
     };
     foreach ($empresa as $r) {
         if (! is_array($r)) {
@@ -748,6 +761,44 @@ function grooflow_handle_buk(PDO $pdo, string $action, array $data): array
     }
 
     if ($action === 'fetch') {
+        // Fallback del FE: enriquecer con huellero (mismo pipeline que fetch-all).
+        if (! empty($data['withDispositivos'])) {
+            try {
+                $all = grooflow_buk_fetch_asistencia_with_dispositivos(
+                    $baseUrl,
+                    $apiToken,
+                    $maxPages,
+                    $desde,
+                    $hasta
+                );
+                $duration = (int) round(microtime(true) * 1000) - $started;
+
+                return [
+                    'ok' => true,
+                    'status' => 200,
+                    'data' => $all,
+                    'totalPages' => 1,
+                    'reportedTotalPages' => 1,
+                    'truncated' => false,
+                    'triedUrl' => grooflow_build_buk_asistencia_url($baseUrl, 1, $pageSize, $desde, $hasta),
+                    'durationMs' => $duration,
+                    'enrichedDispositivo' => true,
+                ];
+            } catch (Throwable $e) {
+                $duration = (int) round(microtime(true) * 1000) - $started;
+
+                return [
+                    'ok' => false,
+                    'status' => 502,
+                    'message' => $e->getMessage(),
+                    'data' => [],
+                    'totalPages' => 1,
+                    'triedUrl' => grooflow_build_buk_asistencia_url($baseUrl, 1, $pageSize, $desde, $hasta),
+                    'durationMs' => $duration,
+                ];
+            }
+        }
+
         $pageRes = grooflow_buk_fetch_page($baseUrl, $apiToken, $page, $pageSize, 45, $desde, $hasta);
         $duration = (int) round(microtime(true) * 1000) - $started;
         if ($pageRes['status'] < 200 || $pageRes['status'] >= 300) {

@@ -13,15 +13,55 @@ function grooflow_revision(mixed $value): string
     return hash('sha256', grooflow_json_encode($value));
 }
 
-function grooflow_atomic(PDO $pdo, callable $work): mixed
+function grooflow_lock_name(PDO $pdo, string $lockKey): string
+{
+    static $dbName = null;
+    if ($dbName === null) {
+        try {
+            $dbName = (string) ($pdo->query('SELECT DATABASE()')->fetchColumn() ?: 'gf');
+        } catch (Throwable) {
+            $dbName = 'gf';
+        }
+    }
+    $raw = 'gf:' . $dbName . ':' . $lockKey;
+    if (strlen($raw) <= 64) {
+        return $raw;
+    }
+
+    return 'gf:' . substr(hash('sha256', $raw), 0, 48);
+}
+
+/**
+ * Ejecuta `$work` de forma atómica serializando únicamente por `$lockKey`
+ * (mediante MySQL GET_LOCK por recurso, con fallback al lock de fila).
+ * Así, guardar `data:inventory` no bloquea a usuarios que guardan `data:pettyCash` u otros módulos.
+ */
+function grooflow_atomic(PDO $pdo, callable $work, string $lockKey = 'global'): mixed
 {
     if ($pdo->inTransaction()) {
         return $work();
     }
-    // One lock serializes multi-resource operations with ordinary edits too.
+    $advisoryName = grooflow_lock_name($pdo, $lockKey);
+    $acquiredAdvisory = false;
+    try {
+        $st = $pdo->prepare('SELECT GET_LOCK(?, 15)');
+        $st->execute([$advisoryName]);
+        $got = $st->fetchColumn();
+        if ($got === 0 || $got === '0') {
+            throw new GrooflowConflict('Otro usuario está guardando este módulo. Intenta nuevamente en unos segundos.');
+        }
+        $acquiredAdvisory = ($got === 1 || $got === '1');
+    } catch (GrooflowConflict $e) {
+        throw $e;
+    } catch (Throwable) {
+        $acquiredAdvisory = false;
+    }
+
     $pdo->beginTransaction();
     try {
-        $pdo->query('SELECT id FROM grooflow_write_lock WHERE id = 1 FOR UPDATE')->fetchColumn();
+        if (! $acquiredAdvisory) {
+            $pdo->query('SELECT id FROM grooflow_write_lock WHERE id = 1 FOR UPDATE')->fetchColumn();
+        }
         $result = $work();
         // MySQL hace commit implícito con DDL (CREATE/ALTER). No llamar commit() si ya no hay TX.
         if ($pdo->inTransaction()) {
@@ -34,6 +74,15 @@ function grooflow_atomic(PDO $pdo, callable $work): mixed
             $pdo->rollBack();
         }
         throw $e;
+    } finally {
+        if ($acquiredAdvisory) {
+            try {
+                $rel = $pdo->prepare('SELECT RELEASE_LOCK(?)');
+                $rel->execute([$advisoryName]);
+            } catch (Throwable) {
+                /* noop: el lock se libera automáticamente al cerrar la conexión */
+            }
+        }
     }
 }
 
@@ -87,6 +136,98 @@ function grooflow_read_resource(PDO $pdo, string $key): array
     return ['ok' => true, 'key' => $key, 'value' => $value, 'revision' => grooflow_revision($value)];
 }
 
+/**
+ * Devuelve solo los hashes de revisión de las claves solicitadas (y permitidas)
+ * en una sola llamada HTTP para polling ligero multi-módulo.
+ *
+ * @param list<string> $keys
+ * @return array<string, string>
+ */
+function grooflow_read_revisions(PDO $pdo, array $keys): array
+{
+    $ctx = grooflow_access_context($pdo);
+    $out = [];
+    foreach ($keys as $key) {
+        $key = trim((string) $key);
+        if ($key === '' || !grooflow_resource_allowed($ctx, $key, false)) {
+            continue;
+        }
+        $val = grooflow_project_resource($ctx, $key, grooflow_kv_get($pdo, $key));
+        $out[$key] = grooflow_revision($val);
+    }
+
+    return $out;
+}
+
+function grooflow_kv_item_count(string $key, mixed $value): int
+{
+    if (!is_array($value)) {
+        return 0;
+    }
+    if ($key === 'data:inventory') {
+        return is_array($value['equipment'] ?? null) ? count($value['equipment']) : 0;
+    }
+    if ($key === 'data:fleet') {
+        return is_array($value['vehicles'] ?? null) ? count($value['vehicles']) : 0;
+    }
+    if (array_is_list($value)) {
+        return count($value);
+    }
+
+    return count($value);
+}
+
+function grooflow_record_kv_snapshot(
+    PDO $pdo,
+    string $key,
+    int $userId,
+    mixed $before,
+    int $beforeCount,
+    int $afterCount
+): void {
+    $tracked = [
+        'data:inventory',
+        'data:fleet',
+        'data:transactions',
+        'data:pettyCash',
+        'data:pettyCashMeta',
+        'data:providers',
+        'settings:system',
+        'settings:asistencia',
+    ];
+    if (!in_array($key, $tracked, true) || $before === null) {
+        return;
+    }
+    try {
+        $json = grooflow_json_encode($before);
+        // Límite de seguridad de 4 MB por snapshot para no inflar la tabla.
+        if (strlen($json) > 4 * 1024 * 1024) {
+            return;
+        }
+        $pdo->prepare('
+            INSERT INTO grooflow_kv_snapshots (k, usuario_id, before_count, after_count, snapshot)
+            VALUES (?, ?, ?, ?, ?)
+        ')->execute([$key, $userId > 0 ? $userId : null, $beforeCount, $afterCount, $json]);
+
+        // Retener las últimas 15 versiones por clave.
+        $keep = $pdo->prepare('
+            SELECT id FROM grooflow_kv_snapshots
+            WHERE k = ?
+            ORDER BY id DESC
+            LIMIT 15
+        ');
+        $keep->execute([$key]);
+        $ids = array_map('intval', $keep->fetchAll(PDO::FETCH_COLUMN) ?: []);
+        if (count($ids) >= 15) {
+            $minKeep = min($ids);
+            $pdo->prepare('DELETE FROM grooflow_kv_snapshots WHERE k = ? AND id < ?')
+                ->execute([$key, $minKeep]);
+        }
+    } catch (Throwable $e) {
+        error_log('[grooflow kv snapshot] ' . $key . ': ' . $e->getMessage());
+    }
+}
+
 function grooflow_write_resource(PDO $pdo, string $key, mixed $incoming, ?string $revision): array
 {
     grooflow_assert_resource($pdo, $key, true);
@@ -122,7 +263,7 @@ function grooflow_write_resource(PDO $pdo, string $key, mixed $incoming, ?string
             );
         }
         if (grooflow_revision($incoming) === grooflow_revision($visible)) {
-            return ['ok' => true, 'revision' => grooflow_revision($visible)];
+            return ['ok' => true, 'revision' => grooflow_revision($visible), 'unchanged' => true];
         }
         if ($revision === null || ! hash_equals(grooflow_revision($visible), $revision)) {
             throw new GrooflowConflict('Los datos cambiaron. Recarga antes de guardar; tu borrador se conserva.');
@@ -148,14 +289,23 @@ function grooflow_write_resource(PDO $pdo, string $key, mixed $incoming, ?string
             $afterMeta = is_array($incoming) ? $incoming : [];
             grooflow_assert_petty_cash_meta_write($ctx, $beforeMeta, $afterMeta);
         }
+        // Correlativos globales de recibo/planilla: nunca bajar el siguiente número (todas las sedes/usuarios).
+        if ($key === 'data:pettyCashPrintCounters') {
+            $incoming = grooflow_merge_petty_cash_print_counters(
+                is_array($full) ? $full : [],
+                is_array($incoming) ? $incoming : []
+            );
+        }
         $global = in_array($key, [
             'data:treasuryBankBalance',
             'data:treasuryUsdBalance',
             'data:providers',
             'data:products',
             'data:chartOfAccounts',
+            'data:pettyCashPrintCounters',
             'settings:config',
             'settings:system',
+            'settings:asistencia',
             'settings:theme',
             'settings:alertThresholds',
             'settings:alertReadState',
@@ -171,15 +321,75 @@ function grooflow_write_resource(PDO $pdo, string $key, mixed $incoming, ?string
         if ($key === 'data:transactions') {
             grooflow_assert_open_months($pdo, is_array($full) ? $full : [], $value);
         }
+        // Preservar apiToken/secretos si el cliente reenvía valor redactado (********) o vacío.
+        $value = grooflow_prepare_kv_write($pdo, $key, $value);
+        $actorId = (int) ($ctx['id'] ?? 0);
+        $beforeCount = grooflow_kv_item_count($key, $full);
+        $afterCount = grooflow_kv_item_count($key, $value);
+
+        // Snapshot automático versionado (últimas 15 versiones por clave crítica).
+        grooflow_record_kv_snapshot($pdo, $key, $actorId, $full, $beforeCount, $afterCount);
+
+        // Respaldo adicional ante reducción en inventario.
+        if ($key === 'data:inventory' && is_array($value) && $beforeCount > $afterCount && is_array($full)) {
+            try {
+                grooflow_kv_set($pdo, 'backup:inventory:before_shrink', [
+                    'savedAt' => gmdate('c'),
+                    'usuarioId' => $actorId,
+                    'beforeEquipment' => $beforeCount,
+                    'afterEquipment' => $afterCount,
+                    'snapshot' => $full,
+                ]);
+            } catch (Throwable $e) {
+                error_log('[grooflow inventory backup] ' . $e->getMessage());
+            }
+        }
+
+        // Auditoría automática en servidor para recursos críticos.
+        $auditedKeys = [
+            'data:inventory',
+            'data:fleet',
+            'data:transactions',
+            'data:pettyCash',
+            'data:pettyCashMeta',
+            'data:providers',
+            'data:users',
+            'data:roles',
+            'settings:system',
+            'settings:asistencia',
+        ];
+        if ($actorId > 0 && in_array($key, $auditedKeys, true)) {
+            try {
+                require_once __DIR__ . '/grooflow_audit.php';
+                $meta = [
+                    'entity' => str_replace(['data:', 'settings:'], '', $key),
+                    'entity_id' => $key,
+                    'beforeCount' => $beforeCount,
+                    'afterCount' => $afterCount,
+                ];
+                if ($key === 'data:inventory' && is_array($value)) {
+                    $meta['beforeCategories'] = is_array($full) && is_array($full['categoryConfig'] ?? null)
+                        ? count($full['categoryConfig'])
+                        : 0;
+                    $meta['afterCategories'] = is_array($value['categoryConfig'] ?? null)
+                        ? count($value['categoryConfig'])
+                        : 0;
+                }
+                grooflow_audit_insert($pdo, ['id' => $actorId], 'kv.save', $meta);
+            } catch (Throwable $e) {
+                error_log('[grooflow kv audit] ' . $key . ': ' . $e->getMessage());
+            }
+        }
         grooflow_kv_set($pdo, $key, $value);
         $saved = grooflow_project_resource($ctx, $key, grooflow_kv_get($pdo, $key));
 
         return ['ok' => true, 'revision' => grooflow_revision($saved)];
-    });
+    }, 'kv:' . $key);
 
-    if (function_exists('grooflow_mgr_sync_after_write')) {
+    if (empty($result['unchanged']) && function_exists('grooflow_mgr_sync_after_write')) {
         grooflow_mgr_sync_after_write($pdo, $key);
     }
+    unset($result['unchanged']);
 
     return $result;
 }

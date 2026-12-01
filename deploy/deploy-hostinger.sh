@@ -64,6 +64,9 @@ export SSH_ASKPASS_REQUIRE=force
 setsid -w rsync "${RSYNC_FLAGS[@]}" \
   --exclude='.git/' \
   --exclude='deploy/ssh.env' \
+  --exclude='deploy/env.ssh' \
+  --exclude='deploy/*.env' \
+  --exclude='deploy/clear_petty_cash_once.php' \
   --exclude='.env' \
   --exclude='.env.local' \
   --exclude='*.log' \

@@ -36,6 +36,8 @@ require_once dirname(__DIR__) . '/lib/grooflow_deploy_guard.php';
 unset($_GET['token']);
 
 grooflow_cors_headers();
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: strict-origin-when-cross-origin');
 
 // Todas las rutas del API GrooFlow deben tratarse como cliente grooflow (permiso acceso_grooflow en login).
 $_SERVER['HTTP_X_GROOMERS_CLIENT'] = 'grooflow';
@@ -100,8 +102,9 @@ function grooflow_dispatch(PDO $pdo): void
 {
     grooflow_ensure_schema($pdo);
     $contentLength = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
-    if ($contentLength > 8 * 1024 * 1024) {
-        api_json_response(['ok' => false, 'error' => 'Payload demasiado grande'], 413);
+    // 18 MB permite PDFs de hasta 12 MB codificados en base64 (~16 MB) sin 413 falso.
+    if ($contentLength > 18 * 1024 * 1024) {
+        api_json_response(['ok' => false, 'error' => 'Payload demasiado grande (máximo 18 MB)'], 413);
 
         return;
     }
@@ -115,28 +118,13 @@ function grooflow_dispatch(PDO $pdo): void
     }
 
     if ($path === '/deploy-integrity' && $method === 'GET') {
-        // Público liviano: permite ver si producción fue pisada (sin datos sensibles).
-        $status = grooflow_deploy_guard_check_and_heal(true);
+        // Respeta throttle (45s) para evitar abuso/spam de alertas desde peticiones públicas.
+        $status = grooflow_deploy_guard_check_and_heal(false);
         api_json_response([
             'ok' => empty($status['drifted']),
             'drifted' => !empty($status['drifted']),
-            'expected' => $status['expected'] ?? null,
-            'actual' => $status['actual'] ?? null,
-            'restored' => $status['restored'] ?? [],
-            'issues' => array_values(array_filter(
-                (array) ($status['issues'] ?? []),
-                static fn ($x) => $x !== 'throttled'
-            )),
             'time' => date('c'),
         ]);
-
-        return;
-    }
-
-    if (str_starts_with($path, '/proxy/sunat/')) {
-        $data = $method === 'POST' ? api_request_json() : $_GET;
-        $result = grooflow_handle_sunat('ruc', $data);
-        api_json_response($result);
 
         return;
     }
@@ -227,7 +215,29 @@ function grooflow_dispatch(PDO $pdo): void
         return;
     }
 
+    // Ficha pública de equipo (QR de etiqueta) — sin autenticación.
+    if ($path === '/public/inventory/equipment' && $method === 'GET') {
+        require_once dirname(__DIR__) . '/lib/grooflow_inventory_public.php';
+        $code = trim((string) ($_GET['code'] ?? ''));
+        $printed = trim((string) ($_GET['printed'] ?? ''));
+        $result = grooflow_inventory_public_equipment(
+            $pdo,
+            $code,
+            $printed !== '' ? $printed : null
+        );
+        api_json_response($result, !empty($result['ok']) ? 200 : 404);
+
+        return;
+    }
+
     api_require_auth($pdo);
+    if (str_starts_with($path, '/proxy/sunat/')) {
+        $data = $method === 'POST' ? api_request_json() : $_GET;
+        $result = grooflow_handle_sunat('ruc', $data);
+        api_json_response($result);
+
+        return;
+    }
     if (str_starts_with($path, '/rrhh/')) {
         grooflow_assert_module($pdo, ['Recursos Humanos']);
         if (!grooflow_access_context($pdo)['admin'] && !grooflow_access_context($pdo)['allSedes']) throw new RuntimeException('Sin permiso para consultar datos globales de RRHH');
@@ -247,7 +257,11 @@ function grooflow_dispatch(PDO $pdo): void
         grooflow_assert_module($pdo, [$module, 'Recursos Humanos']);
     }
     if (str_starts_with($path, '/cost-centers')) {
-        grooflow_assert_module($pdo, ['Centros de Costos', 'Contabilidad', 'Caja Chica']);
+        if ($method !== 'GET') {
+            grooflow_assert_module($pdo, ['Centros de Costos', 'Contabilidad']);
+        } else {
+            grooflow_assert_module($pdo, ['Centros de Costos', 'Contabilidad', 'Caja Chica']);
+        }
     }
     if (str_starts_with($path, '/mgr-pnl')) {
         $mgrModules = ['P&L Gerencial', 'Contabilidad', 'Centros de Costos'];
@@ -277,6 +291,12 @@ function grooflow_dispatch(PDO $pdo): void
     if ($path === '/extornos' || str_starts_with($path, '/extornos/')) {
         require_once dirname(__DIR__) . '/lib/grooflow_extornos.php';
         grooflow_extornos_dispatch($pdo, $path, $method);
+
+        return;
+    }
+    if ($path === '/prestamos' || str_starts_with($path, '/prestamos/')) {
+        require_once dirname(__DIR__) . '/lib/grooflow_prestamos.php';
+        grooflow_prestamos_dispatch($pdo, $path, $method);
 
         return;
     }
@@ -318,6 +338,19 @@ function grooflow_dispatch(PDO $pdo): void
         return;
     }
 
+    if ($path === '/kv/revisions' && $method === 'GET') {
+        $rawKeys = isset($_GET['keys']) ? trim((string) $_GET['keys']) : '';
+        $keys = $rawKeys !== ''
+            ? array_values(array_filter(array_map('trim', explode(',', $rawKeys))))
+            : grooflow_kv_bootstrap_keys();
+        api_json_response([
+            'ok' => true,
+            'revisions' => grooflow_read_revisions($pdo, $keys),
+        ]);
+
+        return;
+    }
+
     if ($path === '/auth/me' && $method === 'GET') {
         $row = api_current_user();
         if (! is_array($row)) {
@@ -354,19 +387,19 @@ function grooflow_dispatch(PDO $pdo): void
 
     if ($path === '/auth/profile' && $method === 'PUT') {
         $data = api_request_json();
-        $profile = grooflow_atomic($pdo, fn () => grooflow_save_own_profile($pdo, $data));
+        $profile = grooflow_atomic($pdo, fn () => grooflow_save_own_profile($pdo, $data), 'auth:profile');
         api_json_response(['ok' => true, 'profile' => $profile]); return;
     }
     if ($path === '/auth/own-password' && $method === 'POST') {
         $data = api_request_json();
-        grooflow_atomic($pdo, fn () => grooflow_own_password($pdo, $data));
+        grooflow_atomic($pdo, fn () => grooflow_own_password($pdo, $data), 'auth:password');
         api_json_response(['ok' => true]); return;
     }
     if ($path === '/auth/sessions' && $method === 'GET') {
         api_json_response(['ok' => true, 'items' => grooflow_own_sessions($pdo)]); return;
     }
     if ($path === '/auth/sessions/revoke-others' && $method === 'POST') {
-        $count = grooflow_atomic($pdo, fn () => grooflow_revoke_other_sessions($pdo));
+        $count = grooflow_atomic($pdo, fn () => grooflow_revoke_other_sessions($pdo), 'auth:sessions');
         api_json_response(['ok' => true, 'revoked' => $count]); return;
     }
 
@@ -474,6 +507,12 @@ function grooflow_dispatch(PDO $pdo): void
     if (preg_match('#^/proxy/buk/(test|fetch|fetch-all|fetch-turnos|probe|sync-usuarios)$#', $path, $m) && $method === 'POST') {
         if ($m[1] === 'test' || $m[1] === 'probe' || $m[1] === 'sync-usuarios' || $m[1] === 'fetch-turnos') {
             grooflow_assert_admin($pdo);
+        } else {
+            grooflow_assert_module($pdo, ['Asistencia', 'Recursos Humanos']);
+            $ctx = grooflow_access_context($pdo);
+            if (empty($ctx['admin']) && empty($ctx['allSedes'])) {
+                throw new RuntimeException('Sin permiso para consultar datos globales de Buk');
+            }
         }
         if ($m[1] === 'sync-usuarios') {
             require_once dirname(__DIR__) . '/lib/grooflow_buk_sync.php';
@@ -490,6 +529,12 @@ function grooflow_dispatch(PDO $pdo): void
     if (preg_match('#^/proxy/buk-pe/(test|fetch|fetch-all|probe|sync-usuarios)$#', $path, $m) && $method === 'POST') {
         if ($m[1] === 'test' || $m[1] === 'probe' || $m[1] === 'sync-usuarios') {
             grooflow_assert_admin($pdo);
+        } else {
+            grooflow_assert_module($pdo, ['Recursos Humanos', 'Asistencia']);
+            $ctx = grooflow_access_context($pdo);
+            if (empty($ctx['admin']) && empty($ctx['allSedes'])) {
+                throw new RuntimeException('Sin permiso para consultar datos globales de Buk.pe');
+            }
         }
         if ($m[1] === 'sync-usuarios') {
             require_once dirname(__DIR__) . '/lib/grooflow_buk_sync.php';
@@ -718,7 +763,7 @@ function grooflow_dispatch(PDO $pdo): void
                 if ($method === 'DELETE') { grooflow_collection_delete($pdo, $name, (string) $id); return null; }
                 if ($id === 'upsert') { grooflow_collection_upsert_many($pdo, $name, $data['records'] ?? $data['items'] ?? $data); return null; }
                 return $id === null ? grooflow_collection_create($pdo, $name, $data) : grooflow_collection_update($pdo, $name, $id, $data);
-            });
+            }, 'kv:' . $key);
             api_json_response(['ok' => true, 'item' => $result]); return;
         }
         $map = [];

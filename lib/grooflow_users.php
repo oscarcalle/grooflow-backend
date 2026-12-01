@@ -685,6 +685,30 @@ function grooflow_find_gestion_user(PDO $pdo, string $idOrEmail): ?array
     return $row ?: null;
 }
 
+function grooflow_revoke_user_tokens(PDO $pdo, int $userId): void
+{
+    if ($userId <= 0) {
+        return;
+    }
+    foreach (['app_auth_tokens', 'api_tokens', 'auth_tokens'] as $table) {
+        try {
+            $pdo->prepare("DELETE FROM `{$table}` WHERE usuario_id = ?")->execute([$userId]);
+        } catch (Throwable $e) {
+            // Tabla no presente en este esquema; continuar.
+        }
+    }
+}
+
+function grooflow_assert_can_mutate_target_user(array $targetUser): void
+{
+    $caller = api_current_user() ?? [];
+    $callerNivel = (int) ($caller['nivel_id'] ?? 0);
+    $targetNivel = (int) ($targetUser['nivel_id'] ?? 0);
+    if ($targetNivel === 2 && $callerNivel !== 2) {
+        throw new RuntimeException('Solo un Super Administrador puede modificar la cuenta de otro Super Administrador');
+    }
+}
+
 function grooflow_set_password(PDO $pdo, string $idOrEmail, string $password): void
 {
     grooflow_validate_password($password);
@@ -692,8 +716,24 @@ function grooflow_set_password(PDO $pdo, string $idOrEmail, string $password): v
     if (! $user) {
         throw new RuntimeException('Usuario no encontrado');
     }
+    grooflow_assert_can_mutate_target_user($user);
+    $targetId = (int) $user['id'];
     $pdo->prepare('UPDATE app_usuarios SET password_hash = ? WHERE id = ?')
-        ->execute([api_password_hash($password), (int) $user['id']]);
+        ->execute([api_password_hash($password), $targetId]);
+    grooflow_revoke_user_tokens($pdo, $targetId);
+    $caller = api_current_user();
+    if (is_array($caller) && ((int) ($caller['id'] ?? 0)) > 0) {
+        try {
+            require_once __DIR__ . '/grooflow_audit.php';
+            grooflow_audit_insert($pdo, $caller, 'user.password_reset', [
+                'entity' => 'user',
+                'entity_id' => (string) $targetId,
+                'email' => (string) ($user['email'] ?? ''),
+            ], (string) $targetId);
+        } catch (Throwable $e) {
+            error_log('[grooflow user audit] ' . $e->getMessage());
+        }
+    }
 }
 
 function grooflow_set_enabled(PDO $pdo, string $idOrEmail, bool $enabled): void
@@ -702,8 +742,26 @@ function grooflow_set_enabled(PDO $pdo, string $idOrEmail, bool $enabled): void
     if (! $user) {
         throw new RuntimeException('Usuario no encontrado');
     }
+    grooflow_assert_can_mutate_target_user($user);
+    $targetId = (int) $user['id'];
     $pdo->prepare('UPDATE app_usuarios SET estado = ? WHERE id = ?')
-        ->execute([$enabled ? 'activo' : 'inactivo', (int) $user['id']]);
+        ->execute([$enabled ? 'activo' : 'inactivo', $targetId]);
+    if (! $enabled) {
+        grooflow_revoke_user_tokens($pdo, $targetId);
+    }
+    $caller = api_current_user();
+    if (is_array($caller) && ((int) ($caller['id'] ?? 0)) > 0) {
+        try {
+            require_once __DIR__ . '/grooflow_audit.php';
+            grooflow_audit_insert($pdo, $caller, $enabled ? 'user.enable' : 'user.disable', [
+                'entity' => 'user',
+                'entity_id' => (string) $targetId,
+                'email' => (string) ($user['email'] ?? ''),
+            ], (string) $targetId);
+        } catch (Throwable $e) {
+            error_log('[grooflow user audit] ' . $e->getMessage());
+        }
+    }
 }
 
 /** @return list<array<string, mixed>> */
