@@ -1102,6 +1102,61 @@ function grooflow_mgr_pnl_statement(PDO $pdo, string $periodo): array
         ];
     }
 
+    // Ingresos reales del periodo (01 VENTAS) desde Transacciones (`data:transactions` en grooflow_kv)
+    $ingresosCount = 0;
+    try {
+        $kvStmt = $pdo->prepare("SELECT value FROM grooflow_kv WHERE k = 'data:transactions' LIMIT 1");
+        $kvStmt->execute();
+        $rawTx = $kvStmt->fetchColumn();
+        if (is_string($rawTx) && $rawTx !== '') {
+            $txList = json_decode($rawTx, true);
+            if (is_array($txList)) {
+                foreach ($txList as $tx) {
+                    if (!is_array($tx) || ($tx['type'] ?? '') !== 'income') {
+                        continue;
+                    }
+                    $dateStr = (string) ($tx['date'] ?? '');
+                    if (!preg_match('/^(\d{4}-\d{2})/', $dateStr, $dm) || $dm[1] !== $periodo) {
+                        continue;
+                    }
+                    $amt = round((float) ($tx['amount'] ?? 0), 2);
+                    if ($amt <= 0) {
+                        continue;
+                    }
+                    $haystack = mb_strtolower(
+                        trim(
+                            (string) ($tx['category'] ?? '') . ' ' .
+                            (string) ($tx['subcategory'] ?? '') . ' ' .
+                            (string) ($tx['concept'] ?? '') . ' ' .
+                            (string) ($tx['description'] ?? '') . ' ' .
+                            (string) ($tx['area'] ?? '')
+                        ),
+                        'UTF-8'
+                    );
+                    $salesCode = '01.04';
+                    if (preg_match('/medicin|consulta|cirug|cl[ií]nic|veterin|lab|ecograf|rayos|hospital/', $haystack)) {
+                        $salesCode = '01.01';
+                    } elseif (preg_match('/peluq|groom|ba[ñn]o|est[eé]tic/', $haystack)) {
+                        $salesCode = '01.02';
+                    } elseif (preg_match('/petshop|tienda|farmac|product|aliment|accesor/', $haystack)) {
+                        $salesCode = '01.03';
+                    } elseif (preg_match('/m[oó]vil|petm[oó]vil|movil/', $haystack)) {
+                        $salesCode = '01.05';
+                    }
+                    if (!isset($byPnl[$salesCode])) {
+                        $salesCode = '01';
+                    }
+                    if (isset($byPnl[$salesCode])) {
+                        $byPnl[$salesCode]['monto'] += $amt;
+                        $ingresosCount++;
+                    }
+                }
+            }
+        }
+    } catch (Throwable $e) {
+        // Si no existe grooflow_kv o hay error de lectura, continuar con ventas en 0
+    }
+
     // Roll-up a padres no cálculo
     foreach (array_reverse($byPnl) as $code => $row) {
         if ($row['es_calculo']) {
@@ -1134,7 +1189,10 @@ function grooflow_mgr_pnl_statement(PDO $pdo, string $periodo): array
         'periodo' => $periodo,
         'lineas' => array_values($byPnl),
         'detalle_centros' => $detail,
-        'nota' => 'P&L gerencial: prioriza mapping por cuenta contable; si falta, infiere por centro de costo. Ventas (01) se alimentarán con reconocimiento de ingresos.',
+        'ingresos_transacciones' => $ingresosCount,
+        'nota' => $ingresosCount > 0
+            ? "P&L gerencial: Ventas (01) alimentadas con {$ingresosCount} ingreso(s) de Transacciones del periodo; costos/gastos desde Centros de Costos distribuidos."
+            : 'P&L gerencial: prioriza mapping por cuenta contable; si falta, infiere por centro de costo. Sin ingresos registrados en Transacciones para este periodo.',
     ];
 }
 
