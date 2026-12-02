@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/grooflow_paths.php';
+
 /**
  * Sincroniza ficha laboral Buk.pe → app_usuarios.
  *
@@ -17,7 +19,7 @@ require_once __DIR__ . '/grooflow_asistencia.php';
 require_once __DIR__ . '/grooflow_kv.php';
 
 if (! function_exists('usuarios_ensure_columns')) {
-    require_once (defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2)) . '/backend/lib/usuarios_api.php';
+    require_once (defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html()) . '/backend/lib/usuarios_api.php';
 }
 
 function grooflow_buk_api_root_from_base(string $baseUrl): string

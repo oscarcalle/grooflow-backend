@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/grooflow_paths.php';
+
 /**
  * Maestro RRHH Buk.pe + catálogos (área / puesto / turno) en MySQL.
  * settings:rrhh solo guarda preferencias UI (columnas, flags, syncLog) — no el array de empleados.
@@ -1226,7 +1228,7 @@ function grooflow_rrhh_seed_catalogs_from_employees(PDO $pdo): void
 {
     grooflow_rrhh_ensure_schema($pdo);
     if (! function_exists('areas_admin_ensure_table')) {
-        $root = defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2);
+        $root = defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html();
         require_once $root . '/backend/lib/areas_admin_api.php';
     }
     areas_admin_ensure_table($pdo);
@@ -1439,7 +1441,7 @@ function grooflow_rrhh_list_employees(PDO $pdo, array $query): array
 
 function grooflow_rrhh_export_excel(PDO $pdo, array $query): void
 {
-    $root = defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2);
+    $root = defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html();
     require_once $root . '/backend/lib/excel_xlsx.php';
     $out = excel_export_begin('rrhh-colaboradores.xlsx');
     fputcsv($out, [
@@ -2228,7 +2230,7 @@ function grooflow_rrhh_project_asistencia_staff(PDO $pdo, array $options = []): 
     grooflow_rrhh_ensure_schema($pdo);
     grooflow_asistencia_ensure_schema($pdo);
     if (! function_exists('auth_user_sedes_assigned')) {
-        require_once (defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2)) . '/backend/lib/auth_api.php';
+        require_once (defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html()) . '/backend/lib/auth_api.php';
     }
 
     $settings = grooflow_asistencia_get_settings($pdo);

@@ -5,3 +5,6 @@
 .env.local
 deploy/ssh.env
 deploy/env.ssh
+
+# Python
+__pycache__/

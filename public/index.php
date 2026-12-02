@@ -2,9 +2,11 @@
 
 declare(strict_types=1);
 
-$grooflowRoot = dirname(__DIR__, 2);
+require_once dirname(__DIR__) . '/lib/grooflow_paths.php';
+// public_html (también cuando grooflow-backend es un symlink a una release atómica).
+$grooflowRoot = grooflow_public_html();
 if (! is_file($grooflowRoot . '/config.php')) {
-    $grooflowRoot = dirname(__DIR__, 3);
+    $grooflowRoot = dirname($grooflowRoot);
 }
 require_once $grooflowRoot . '/config.php';
 require_once $grooflowRoot . '/backend/lib/dashboard_helpers.php';
@@ -332,7 +334,15 @@ function grooflow_dispatch(PDO $pdo): void
 
     if ($path === '/bootstrap' && $method === 'GET') {
         $values = []; $revisions = [];
-        foreach (grooflow_kv_bootstrap_keys() as $key) {
+        // ?keys=a,b,c → solo esas claves (las demás se cargan bajo demanda en su módulo).
+        // Sin parámetro se mantiene la lista completa (compatibilidad con clientes antiguos).
+        $bootstrapKeys = grooflow_kv_bootstrap_keys();
+        $requestedRaw = isset($_GET['keys']) ? trim((string) $_GET['keys']) : '';
+        if ($requestedRaw !== '') {
+            $requested = array_filter(array_map('trim', explode(',', $requestedRaw)));
+            $bootstrapKeys = array_values(array_intersect($bootstrapKeys, $requested));
+        }
+        foreach ($bootstrapKeys as $key) {
             if (!grooflow_resource_allowed(grooflow_access_context($pdo), $key)) continue;
             $entry = grooflow_read_resource($pdo, $key);
             $values[$key] = $entry['value'];
@@ -935,7 +945,7 @@ function grooflow_dispatch(PDO $pdo): void
 
     if ($path === '/catalog/areas' && $method === 'GET') {
         if (! function_exists('areas_admin_list_active')) {
-            require_once (defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2)) . '/backend/lib/areas_admin_api.php';
+            require_once (defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html()) . '/backend/lib/areas_admin_api.php';
         }
         areas_admin_ensure_table($pdo);
         $onlyActive = ! isset($_GET['all']);
@@ -952,7 +962,7 @@ function grooflow_dispatch(PDO $pdo): void
     if ($path === '/catalog/areas' && $method === 'POST') {
 
         if (! function_exists('areas_admin_create')) {
-            require_once (defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2)) . '/backend/lib/areas_admin_api.php';
+            require_once (defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html()) . '/backend/lib/areas_admin_api.php';
         }
         api_json_response(['ok' => true, 'item' => areas_admin_create($pdo, api_request_json())]);
 
@@ -962,7 +972,7 @@ function grooflow_dispatch(PDO $pdo): void
     if (preg_match('#^/catalog/areas/(\d+)$#', $path, $m) && ($method === 'PUT' || $method === 'PATCH')) {
 
         if (! function_exists('areas_admin_update')) {
-            require_once (defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2)) . '/backend/lib/areas_admin_api.php';
+            require_once (defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html()) . '/backend/lib/areas_admin_api.php';
         }
         api_json_response(['ok' => true, 'item' => areas_admin_update($pdo, (int) $m[1], api_request_json())]);
 
@@ -972,7 +982,7 @@ function grooflow_dispatch(PDO $pdo): void
     if (preg_match('#^/catalog/areas/(\d+)$#', $path, $m) && $method === 'DELETE') {
 
         if (! function_exists('areas_admin_delete')) {
-            require_once (defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2)) . '/backend/lib/areas_admin_api.php';
+            require_once (defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html()) . '/backend/lib/areas_admin_api.php';
         }
         areas_admin_delete($pdo, (int) $m[1]);
         api_json_response(['ok' => true]);

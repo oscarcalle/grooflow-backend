@@ -16,8 +16,11 @@ declare(strict_types=1);
  *   sin exec (como Hostinger), genera un dump `.sql.gz` completo vía PDO en streaming
  *   sobre todas las tablas `grooflow_*` (restaurable directo en MySQL / phpMyAdmin).
  * - Retención automática: 7 diarios + 4 semanales (domingos).
- * - Si existe la variable de entorno GROOFLOW_BACKUP_RCLONE_REMOTE (ej. "r2:grooflow-backups")
- *   y exec está habilitado, copia el dump a almacenamiento offsite con rclone.
+ * - Copia offsite (regla 3-2-1) a Cloudflare R2 / Backblaze B2 / S3 sin exec: subida nativa
+ *   con cURL + SigV4 si están configuradas las credenciales GROOFLOW_S3_* (ver lib/grooflow_s3.php;
+ *   recomendado: archivo ../grooflow-s3.env fuera de public_html). Prefijo en el bucket:
+ *   GROOFLOW_BACKUP_S3_PREFIX (default "db-backups/"). La retención 7d/4s se aplica también allí.
+ * - Alternativa: GROOFLOW_BACKUP_RCLONE_REMOTE (ej. "r2:grooflow-backups") si hay exec + rclone.
  * - Registra el resultado en grooflow_kv ('system:lastBackup').
  */
 if (PHP_SAPI !== 'cli') {
@@ -25,13 +28,16 @@ if (PHP_SAPI !== 'cli') {
     exit;
 }
 
-$root = dirname(__DIR__, 3);
+require_once dirname(__DIR__, 2) . '/lib/grooflow_paths.php';
+// public_html (también si grooflow-backend es un symlink a una release atómica).
+$root = grooflow_public_html();
 if (!is_file($root . '/config.php')) {
-    $root = dirname(__DIR__, 4);
+    $root = dirname($root);
 }
 require_once $root . '/config.php';
-require_once $root . '/grooflow-backend/lib/grooflow_schema.php';
-require_once $root . '/grooflow-backend/lib/grooflow_kv.php';
+require_once dirname(__DIR__, 2) . '/lib/grooflow_schema.php';
+require_once dirname(__DIR__, 2) . '/lib/grooflow_kv.php';
+require_once dirname(__DIR__, 2) . '/lib/grooflow_s3.php';
 
 $backupDir = dirname($root) . '/grooflow-backups';
 if (!is_dir($backupDir) && !@mkdir($backupDir, 0700, true)) {
@@ -184,10 +190,27 @@ if (!$ok && isset($pdo) && $pdo instanceof PDO) {
 
 $sizeBytes = $ok && is_file($outFile) ? (int) filesize($outFile) : 0;
 
-// Copia offsite opcional con rclone (Cloudflare R2 / Backblaze B2 / S3) si exec está disponible.
+// Copia offsite: S3 nativo (R2/B2) si está configurado; si no, rclone cuando hay exec.
 $offsiteOk = null;
+$offsiteMethod = null;
+$offsiteError = null;
+$s3Prefix = trim((string) (getenv('GROOFLOW_BACKUP_S3_PREFIX') ?: 'db-backups/'));
+if ($s3Prefix !== '' && !str_ends_with($s3Prefix, '/')) {
+    $s3Prefix .= '/';
+}
+if ($ok && grooflow_s3_enabled()) {
+    $offsiteMethod = 's3';
+    try {
+        grooflow_s3_put_file($s3Prefix . basename($outFile), $outFile, 'application/gzip');
+        $offsiteOk = true;
+    } catch (Throwable $e) {
+        $offsiteOk = false;
+        $offsiteError = $e->getMessage();
+    }
+}
 $rcloneRemote = trim((string) (getenv('GROOFLOW_BACKUP_RCLONE_REMOTE') ?: ''));
-if ($ok && $canExec && $rcloneRemote !== '') {
+if ($ok && $offsiteOk === null && $canExec && $rcloneRemote !== '') {
+    $offsiteMethod = 'rclone';
     $rclone = trim((string) @shell_exec('command -v rclone 2>/dev/null'));
     if ($rclone !== '') {
         $rcExit = 1;
@@ -200,12 +223,19 @@ if ($ok && $canExec && $rcloneRemote !== '') {
     }
 }
 
-// Retención: conservar últimos 7 daily_* y últimos 4 weekly_*.
-$prune = static function (string $pattern, int $keep): void {
+// Retención: conservar últimos 7 daily_* y últimos 4 weekly_* (local y, si aplica, en el bucket).
+$prune = static function (string $pattern, int $keep) use ($offsiteMethod, $s3Prefix): void {
     $files = glob($pattern) ?: [];
     rsort($files);
     foreach (array_slice($files, $keep) as $old) {
         @unlink($old);
+        if ($offsiteMethod === 's3') {
+            try {
+                grooflow_s3_delete($s3Prefix . basename($old));
+            } catch (Throwable $e) {
+                error_log('[grooflow backup] offsite prune: ' . $e->getMessage());
+            }
+        }
     }
 };
 $prune($backupDir . '/daily_*', 7);
@@ -219,6 +249,8 @@ $summary = [
     'file' => $ok ? basename($outFile) : null,
     'sizeBytes' => $sizeBytes,
     'offsiteOk' => $offsiteOk,
+    'offsiteMethod' => $offsiteMethod,
+    'offsiteError' => $offsiteError,
     'error' => $errorMsg !== '' ? $errorMsg : null,
 ];
 

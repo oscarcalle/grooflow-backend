@@ -7,6 +7,8 @@ declare(strict_types=1);
  * Plantilla de campos editable por admin del sistema.
  */
 
+require_once __DIR__ . '/grooflow_blob_store.php';
+
 const GROOFLOW_EXTORNOS_MODULE = 'Extornos';
 const GROOFLOW_EXTORNOS_ESTADOS = [
     'borrador',
@@ -1118,14 +1120,21 @@ function grooflow_extornos_parse_payload(array $in, array $template, bool $stric
 function grooflow_extornos_save_adjunto(PDO $pdo, int $extornoId, string $tipo, array $file, int $userId): void
 {
     if ($tipo === 'boleta' || $tipo === 'comprobante_pago') {
+        $old = $pdo->prepare('SELECT data FROM grooflow_extornos_adjuntos WHERE extorno_id = ? AND tipo = ?');
+        $old->execute([$extornoId, $tipo]);
+        foreach ($old->fetchAll(PDO::FETCH_COLUMN) as $stored) {
+            grooflow_blob_forget((string) $stored);
+        }
         $pdo->prepare('DELETE FROM grooflow_extornos_adjuntos WHERE extorno_id = ? AND tipo = ?')->execute([$extornoId, $tipo]);
     }
+    // Con object storage configurado, el archivo va al bucket y aquí solo queda la referencia.
+    $stored = grooflow_blob_store('extornos/' . $extornoId, $file['bytes'], (string) $file['mime']);
     $pdo->prepare('
         INSERT INTO grooflow_extornos_adjuntos
             (extorno_id, tipo, nombre, mime, size_bytes, data, hash, created_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ')->execute([
-        $extornoId, $tipo, $file['nombre'], $file['mime'], strlen($file['bytes']), $file['bytes'], $file['hash'], $userId ?: null,
+        $extornoId, $tipo, $file['nombre'], $file['mime'], strlen($file['bytes']), $stored, $file['hash'], $userId ?: null,
     ]);
 }
 
@@ -1630,6 +1639,11 @@ function grooflow_extornos_delete(PDO $pdo, int $id): void
                 (extorno_id, from_estado, to_estado, accion, nota, user_id, user_nombre)
             VALUES (?, ?, ?, ?, ?, ?, ?)
         ')->execute([$id, $estado, 'eliminado', 'eliminar', null, $userId ?: null, mb_substr($userName, 0, 190)]);
+        $oldFiles = $pdo->prepare('SELECT data FROM grooflow_extornos_adjuntos WHERE extorno_id = ?');
+        $oldFiles->execute([$id]);
+        foreach ($oldFiles->fetchAll(PDO::FETCH_COLUMN) as $stored) {
+            grooflow_blob_forget((string) $stored);
+        }
         $pdo->prepare('DELETE FROM grooflow_extornos_adjuntos WHERE extorno_id = ?')->execute([$id]);
         $pdo->prepare('DELETE FROM grooflow_extornos_firmas_blob WHERE extorno_id = ?')->execute([$id]);
         $pdo->prepare('DELETE FROM grooflow_extornos WHERE id = ?')->execute([$id]);
@@ -1790,7 +1804,7 @@ function grooflow_extornos_adjunto(PDO $pdo, int $adjuntoId): array
         'tipo' => (string) $row['tipo'],
         'nombre' => (string) $row['nombre'],
         'mime' => (string) $row['mime'],
-        'dataUrl' => 'data:' . $row['mime'] . ';base64,' . base64_encode((string) $row['data']),
+        'dataUrl' => 'data:' . $row['mime'] . ';base64,' . base64_encode(grooflow_blob_load($row['data'])),
     ];
 }
 
@@ -1845,7 +1859,7 @@ function grooflow_extornos_planilla(PDO $pdo, int $id): array
             'tipo' => (string) $r['tipo'],
             'nombre' => (string) $r['nombre'],
             'mime' => (string) $r['mime'],
-            'dataUrl' => 'data:' . $r['mime'] . ';base64,' . base64_encode((string) $r['data']),
+            'dataUrl' => 'data:' . $r['mime'] . ';base64,' . base64_encode(grooflow_blob_load($r['data'])),
         ];
     }
     $tpl = grooflow_extornos_template($pdo);

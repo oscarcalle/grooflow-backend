@@ -7,10 +7,13 @@ declare(strict_types=1);
  * intenta auto-restaurar archivos críticos y notifica por correo / auditoría.
  */
 
+require_once __DIR__ . '/grooflow_paths.php';
+
 function grooflow_deploy_guard_paths(): array
 {
-    $backendRoot = dirname(__DIR__);
-    $publicHtml = dirname($backendRoot);
+    // Rutas lógicas (symlinks incluidos) para que el guard funcione con deploy atómico.
+    $publicHtml = grooflow_public_html();
+    $backendRoot = $publicHtml . '/grooflow-backend';
     $frontend = $publicHtml . '/grooflow';
     $backup = $publicHtml . '/.grooflow-canonical-backup';
 

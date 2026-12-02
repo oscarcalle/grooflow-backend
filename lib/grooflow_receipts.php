@@ -10,6 +10,8 @@ declare(strict_types=1);
 const GROOFLOW_RECEIPT_PHOTO_MAX_BYTES = 2_500_000;
 
 /** @return array<string, string> módulo de URL => módulo de menú */
+require_once __DIR__ . '/grooflow_blob_store.php';
+
 function grooflow_receipt_photo_modules(): array
 {
     return ['caja-chica' => 'Caja Chica'];
@@ -216,12 +218,20 @@ function grooflow_receipt_save_photo(PDO $pdo, string $modulo, string $refId, ar
     }
     $hash = hash('sha256', $bytes);
     $userId = (int) ((api_current_user() ?? [])['id'] ?? 0);
+    // Con object storage configurado, la foto/PDF va al bucket y en MySQL solo queda la referencia.
+    $previous = $pdo->prepare('SELECT data FROM grooflow_comprobante_fotos WHERE modulo = ? AND ref_id = ?');
+    $previous->execute([$modulo, $refId]);
+    $previousStored = $previous->fetchColumn();
+    $stored = grooflow_blob_store('comprobantes/' . $modulo, $bytes, $m[1]);
     $pdo->prepare('
         INSERT INTO grooflow_comprobante_fotos (modulo, ref_id, mime, size_bytes, photo_hash, data, usuario_id)
         VALUES (?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE mime = VALUES(mime), size_bytes = VALUES(size_bytes),
             photo_hash = VALUES(photo_hash), data = VALUES(data), usuario_id = VALUES(usuario_id)
-    ')->execute([$modulo, $refId, $m[1], strlen($bytes), $hash, $bytes, $userId ?: null]);
+    ')->execute([$modulo, $refId, $m[1], strlen($bytes), $hash, $stored, $userId ?: null]);
+    if (is_string($previousStored) && $previousStored !== $stored) {
+        grooflow_blob_forget($previousStored);
+    }
 
     $dup = $pdo->prepare('SELECT ref_id FROM grooflow_comprobante_fotos WHERE photo_hash = ? AND NOT (modulo = ? AND ref_id = ?) LIMIT 1');
     $dup->execute([$hash, $modulo, $refId]);
@@ -243,7 +253,7 @@ function grooflow_receipt_get_photo(PDO $pdo, string $modulo, string $refId): ar
     if (!is_array($row)) {
         throw new RuntimeException('Comprobante no encontrado');
     }
-    return ['mime' => (string) $row['mime'], 'dataUrl' => 'data:' . $row['mime'] . ';base64,' . base64_encode((string) $row['data'])];
+    return ['mime' => (string) $row['mime'], 'dataUrl' => 'data:' . $row['mime'] . ';base64,' . base64_encode(grooflow_blob_load($row['data']))];
 }
 
 function grooflow_receipt_delete_photo(PDO $pdo, string $modulo, string $refId): void
@@ -252,6 +262,12 @@ function grooflow_receipt_delete_photo(PDO $pdo, string $modulo, string $refId):
     $refId = grooflow_receipt_valid_ref($refId);
     grooflow_receipts_ensure_schema($pdo);
     grooflow_receipt_assert_can_access($pdo, $modulo, $refId, true);
+    $old = $pdo->prepare('SELECT data FROM grooflow_comprobante_fotos WHERE modulo = ? AND ref_id = ?');
+    $old->execute([$modulo, $refId]);
+    $oldStored = $old->fetchColumn();
+    if (is_string($oldStored)) {
+        grooflow_blob_forget($oldStored);
+    }
     $pdo->prepare('DELETE FROM grooflow_comprobante_fotos WHERE modulo = ? AND ref_id = ?')->execute([$modulo, $refId]);
 }
 

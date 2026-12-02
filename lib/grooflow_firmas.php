@@ -11,6 +11,8 @@ const GROOFLOW_FIRMAS_MODULE = 'Banco de Firmas';
 const GROOFLOW_FIRMAS_MAX_FILE = 4194304;
 const GROOFLOW_FIRMAS_MAX_PNG = 1572864;
 
+require_once __DIR__ . '/grooflow_blob_store.php';
+
 function grooflow_firmas_ensure_schema(PDO $pdo): void
 {
     static $done = false;
@@ -402,6 +404,11 @@ function grooflow_firmas_find(PDO $pdo, string $id, bool $withFile = false): arr
         throw new RuntimeException('Documento no encontrado');
     }
     [, $userId] = grooflow_firmas_user();
+    if ($withFile && array_key_exists('archivo', $row)) {
+        // Referencia a object storage → bytes reales (los documentos antiguos ya son bytes).
+        $row['archivo_ref'] = $row['archivo'];
+        $row['archivo'] = grooflow_blob_load($row['archivo']);
+    }
     if (!grooflow_firmas_sees_all($pdo) && (int) $row['created_by'] !== $userId && (int) $row['firmante_user_id'] !== $userId) {
         throw new RuntimeException('No tienes permiso para ver este documento');
     }
@@ -436,6 +443,8 @@ function grooflow_firmas_doc_create(PDO $pdo, array $body): array
         $mime = strtolower($m[1]);
     }
     $id = 'fd-' . bin2hex(random_bytes(8));
+    // Con object storage configurado, el documento va al bucket y en MySQL solo queda la referencia.
+    $storedFile = grooflow_blob_store('firmas/' . $id, $bin, $mime);
     $stmt = $pdo->prepare('INSERT INTO grooflow_firmas_documentos (id, titulo, nombre_archivo, mime, sha256, archivo, modo, firmante_user_id, estado, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
     $stmt->execute([
         $id,
@@ -443,7 +452,7 @@ function grooflow_firmas_doc_create(PDO $pdo, array $body): array
         $nombre,
         $mime,
         hash('sha256', $bin),
-        $bin,
+        $storedFile,
         $modo,
         $firmante,
         'pendiente',
@@ -544,6 +553,12 @@ function grooflow_firmas_doc_delete(PDO $pdo, string $id): void
     $row = grooflow_firmas_find($pdo, $id);
     if ((string) $row['estado'] !== 'pendiente') {
         throw new InvalidArgumentException('Solo se puede eliminar un documento que todavía no se firma');
+    }
+    $old = $pdo->prepare('SELECT archivo FROM grooflow_firmas_documentos WHERE id = ?');
+    $old->execute([$id]);
+    $oldStored = $old->fetchColumn();
+    if (is_string($oldStored)) {
+        grooflow_blob_forget($oldStored);
     }
     $pdo->prepare('DELETE FROM grooflow_firmas_documentos WHERE id = ?')->execute([$id]);
 }

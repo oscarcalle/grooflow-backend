@@ -2,13 +2,15 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/grooflow_paths.php';
+
 function grooflow_sedes_tenants_api(): void
 {
     static $loaded = false;
     if ($loaded) {
         return;
     }
-    $root = defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2);
+    $root = defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html();
     require_once $root . '/backend/lib/tenants_api.php';
     $loaded = true;
 }

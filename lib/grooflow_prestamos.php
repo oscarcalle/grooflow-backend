@@ -31,6 +31,8 @@ const GROOFLOW_PRESTAMOS_MESES = [
     12 => 'Diciembre',
 ];
 
+require_once __DIR__ . '/grooflow_blob_store.php';
+
 function grooflow_prestamos_ensure_schema(PDO $pdo): void
 {
     static $done = false;
@@ -1880,7 +1882,19 @@ function grooflow_prestamos_delete(PDO $pdo, int $id): void
     grooflow_prestamos_ensure_schema($pdo);
     grooflow_prestamos_require($pdo, 'eliminar');
     grooflow_prestamos_find($pdo, $id);
+    grooflow_prestamos_forget_pdf($pdo, $id);
     $pdo->prepare('DELETE FROM grooflow_prestamos WHERE id = ?')->execute([$id]);
+}
+
+/** Programa el borrado del PDF en object storage (si aplica) al eliminar el registro. */
+function grooflow_prestamos_forget_pdf(PDO $pdo, int $id): void
+{
+    $stmt = $pdo->prepare('SELECT data FROM grooflow_prestamos_pdf WHERE prestamo_id = ?');
+    $stmt->execute([$id]);
+    $stored = $stmt->fetchColumn();
+    if (is_string($stored)) {
+        grooflow_blob_forget($stored);
+    }
 }
 
 function grooflow_prestamos_regenerar(PDO $pdo, int $id, array $data): array
@@ -2230,6 +2244,11 @@ function grooflow_prestamos_put_pdf(PDO $pdo, int $id, array $body): array
     grooflow_prestamos_require($pdo, 'editar');
     grooflow_prestamos_find($pdo, $id);
     $file = grooflow_prestamos_decode_pdf($body);
+    // Con object storage configurado, el PDF va al bucket y en MySQL solo queda la referencia.
+    $previous = $pdo->prepare('SELECT data FROM grooflow_prestamos_pdf WHERE prestamo_id = ?');
+    $previous->execute([$id]);
+    $previousStored = $previous->fetchColumn();
+    $stored = grooflow_blob_store('prestamos/' . $id, $file['bin'], (string) $file['mime']);
 
     $pdo->beginTransaction();
     try {
@@ -2247,7 +2266,7 @@ function grooflow_prestamos_put_pdf(PDO $pdo, int $id, array $body): array
             $id,
             $file['mime'],
             $file['size'],
-            $file['bin'],
+            $stored,
             $file['nombre'],
             $file['hash'],
         ]);
@@ -2267,6 +2286,9 @@ function grooflow_prestamos_put_pdf(PDO $pdo, int $id, array $body): array
             $id,
         ]);
         $pdo->commit();
+        if (is_string($previousStored) && $previousStored !== $stored) {
+            grooflow_blob_forget($previousStored);
+        }
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) {
             $pdo->rollBack();
@@ -2300,7 +2322,7 @@ function grooflow_prestamos_get_pdf(PDO $pdo, int $id): array
         'mime' => (string) $row['mime'],
         'size' => (int) $row['size_bytes'],
         'hash' => (string) $row['hash'],
-        'dataUrl' => 'data:' . $row['mime'] . ';base64,' . base64_encode((string) $row['data']),
+        'dataUrl' => 'data:' . $row['mime'] . ';base64,' . base64_encode(grooflow_blob_load($row['data'])),
         'updatedAt' => $row['updated_at'] ?? null,
     ];
 }
@@ -2310,6 +2332,7 @@ function grooflow_prestamos_delete_pdf(PDO $pdo, int $id): void
     grooflow_prestamos_ensure_schema($pdo);
     grooflow_prestamos_require($pdo, 'editar');
     grooflow_prestamos_find($pdo, $id);
+    grooflow_prestamos_forget_pdf($pdo, $id);
     $pdo->prepare('DELETE FROM grooflow_prestamos_pdf WHERE prestamo_id = ?')->execute([$id]);
     $pdo->prepare('
         UPDATE grooflow_prestamos SET

@@ -2,11 +2,13 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/grooflow_paths.php';
+
 if (! function_exists('usuarios_create')) {
-    require_once (defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2)) . '/backend/lib/usuarios_api.php';
+    require_once (defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html()) . '/backend/lib/usuarios_api.php';
 }
 if (! function_exists('auth_user_sedes_assigned')) {
-    require_once (defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2)) . '/backend/lib/auth_api.php';
+    require_once (defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html()) . '/backend/lib/auth_api.php';
 }
 
 function grooflow_default_role_for_nivel(int $nivelId): string
@@ -229,7 +231,7 @@ function grooflow_user_gestion_avatar_url(array $row): string
         return '';
     }
     if (! function_exists('uploads_public_path')) {
-        require_once (defined('CRON_ROOT') ? CRON_ROOT : dirname(__DIR__, 2)) . '/backend/lib/uploads_api.php';
+        require_once (defined('CRON_ROOT') ? CRON_ROOT : grooflow_public_html()) . '/backend/lib/uploads_api.php';
     }
 
     return uploads_public_path($raw);
