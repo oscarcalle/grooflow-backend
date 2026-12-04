@@ -1,4 +1,43 @@
-# GrooFlow backend (PHP)
+# GrooFlow Backend
+
+**API REST en PHP para gestión operativa, recursos humanos y asistencia.**
+
+GrooFlow integra datos de personal y marcaciones con procesos operativos de una organización. Este repositorio contiene el backend PHP; el frontend React y el panel Gestión son componentes separados.
+
+## Funcionalidades
+
+- Sincronización de personal con Buk y marcaciones con Ctrlit.
+- Gestión de asistencia, sedes, horarios, dotación y organigramas.
+- Pipelines automatizados con ejecución HTTP o CLI y endpoints de salud.
+- Módulos de operaciones financieras, centros de costos, permisos, auditoría e inventario.
+- Pruebas de seguridad, CORS, permisos y lógica de despliegue.
+
+## Arquitectura
+
+```mermaid
+flowchart LR
+  UI[Frontend React] --> API[API REST PHP]
+  API --> LIB[Servicios de dominio]
+  LIB --> DB[(MySQL)]
+  JOB[Scheduler / CLI] --> PIPE[Pipelines]
+  PIPE --> BUK[Buk]
+  PIPE --> CTRL[Ctrlit]
+  PIPE --> DB
+```
+
+| Directorio | Responsabilidad |
+|---|---|
+| `public/` | Entrada HTTP |
+| `lib/` | Módulos y servicios |
+| `bin/`, `cron-jobs/` | Procesos programados |
+| `sql/` | Esquema de referencia |
+| `postman/` | Colecciones de API |
+| `tests/` | Pruebas automatizadas |
+| `deploy/` | Herramientas de publicación |
+
+## Requisitos y configuración
+
+PHP CLI, MySQL y acceso a una configuración local compatible con el panel Gestión (incluida la tabla `app_usuarios`). Las integraciones externas requieren credenciales autorizadas. El frontend no está incluido. No utilizar datos de producción para desarrollar o probar.
 
 API REST para el frontend React. Reutiliza `config.php` y `app_usuarios` del panel Gestión.
 
@@ -91,3 +130,20 @@ python deploy/deploy-hostinger-sftp.py    # frontend dist + backend (SFTP)
 ```
 
 El script SFTP verifica que `index.html` en el servidor coincida con el build local (evita servir bundles viejos).
+
+
+## Pruebas locales
+
+Desde la raíz del repositorio, con PHP y Python 3 disponibles:
+
+```bash
+php tests/grooflow_cors_test.php
+python3 tests/deploy_script_test.py
+```
+
+Consultar los demás scripts de `tests/` y sus requisitos antes de ejecutarlos. No ejecutar pruebas contra producción.
+
+## Contribuciones y estado
+
+El proyecto está en evolución. Consulta [CONTRIBUTING.md](CONTRIBUTING.md) para reportar errores y proponer mejoras, y [CHANGELOG.md](CHANGELOG.md) para el historial documentado. La [guía de seguridad](SECURITY.md) describe cómo comunicar vulnerabilidades. Las capturas de interfaz deberán provenir de una instancia de demostración con datos ficticios.
+
