@@ -204,6 +204,127 @@ function test_petty_cash_meta_reopen_requires_admin(): void {
     echo "✓ Test PASSED: reopen weekClosures solo admin y sin semanas posteriores\n";
 }
 
+function test_petty_cash_meta_tombstone_beats_inferred_closure(): void {
+    $meta = grooflow_apply_petty_cash_meta_tombstones([
+        'weekClosures' => [
+            [
+                'id' => 'recon-cl-7-2026-W50',
+                'custodianId' => '7',
+                'weekNumber' => '2026-W50',
+                'closedAt' => '2026-12-23T05:00:00.000Z',
+            ],
+            [
+                'id' => 'recon-cl-7-2026-W49',
+                'custodianId' => '7',
+                'weekNumber' => '2026-W49',
+                'closedAt' => '2026-12-23T23:02:05.624Z',
+            ],
+        ],
+        'weekReopens' => [
+            [
+                'id' => 'reopen-7-2026-W50',
+                'custodianId' => '7',
+                'weekNumber' => '2026-W50',
+                'reopenedAt' => '2026-12-28T17:57:19.818Z',
+            ],
+        ],
+    ]);
+    $weeks = array_map(static fn ($c) => (string) ($c['weekNumber'] ?? ''), $meta['weekClosures']);
+    if (in_array('2026-W50', $weeks, true) || !in_array('2026-W49', $weeks, true)) {
+        throw new RuntimeException('La reapertura debe quitar solo el cierre inferido de esa semana');
+    }
+    if (count($meta['weekReopens']) !== 1) {
+        throw new RuntimeException('La reapertura vigente debe conservarse');
+    }
+    echo "✓ Test PASSED: tombstone quita cierre inferido reabierto\n";
+}
+
+function test_petty_cash_meta_stale_write_keeps_reopen(): void {
+    $before = [
+        'weekClosures' => [
+            ['id' => 'recon-cl-7-2026-W49', 'custodianId' => '7', 'weekNumber' => '2026-W49', 'closedAt' => '2026-12-16T05:00:00.000Z'],
+        ],
+        'weekPreClosures' => [],
+        'fundDeliveries' => [
+            ['id' => 'd1', 'custodianId' => '7', 'weekNumber' => '2026-W50'],
+        ],
+        'weekReopens' => [
+            [
+                'id' => 'reopen-7-2026-W50',
+                'custodianId' => '7',
+                'weekNumber' => '2026-W50',
+                'reopenedAt' => '2026-12-28T17:57:19.818Z',
+            ],
+        ],
+    ];
+    $stale = [
+        'weekClosures' => [
+            ['id' => 'recon-cl-7-2026-W49', 'custodianId' => '7', 'weekNumber' => '2026-W49', 'closedAt' => '2026-12-16T05:00:00.000Z'],
+            ['id' => 'recon-cl-7-2026-W50', 'custodianId' => '7', 'weekNumber' => '2026-W50', 'closedAt' => '2026-12-23T05:00:00.000Z'],
+        ],
+        'weekPreClosures' => [],
+        'fundDeliveries' => [
+            ['id' => 'd1', 'custodianId' => '7', 'weekNumber' => '2026-W50'],
+        ],
+        'weekReopens' => [],
+    ];
+    $clean = grooflow_sanitize_petty_cash_meta_write($before, $stale);
+    $weeks = array_map(static fn ($c) => (string) ($c['weekNumber'] ?? ''), $clean['weekClosures']);
+    if (in_array('2026-W50', $weeks, true)) {
+        throw new RuntimeException('Una sesión vieja no debe volver a cerrar la semana reabierta');
+    }
+    if (count($clean['weekReopens']) !== 1) {
+        throw new RuntimeException('La reapertura debe conservarse ante un guardado viejo');
+    }
+
+    $reclosed = grooflow_sanitize_petty_cash_meta_write($before, [
+        'weekClosures' => [
+            ['id' => 'recon-cl-7-2026-W49', 'custodianId' => '7', 'weekNumber' => '2026-W49', 'closedAt' => '2026-12-16T05:00:00.000Z'],
+            ['id' => 'close-7-2026-W50', 'custodianId' => '7', 'weekNumber' => '2026-W50', 'closedAt' => '2026-12-28T19:10:00.000Z'],
+        ],
+        'weekPreClosures' => [],
+        'fundDeliveries' => [
+            ['id' => 'd1', 'custodianId' => '7', 'weekNumber' => '2026-W50'],
+        ],
+        'weekReopens' => [],
+    ]);
+    $reclosedWeeks = array_map(static fn ($c) => (string) ($c['weekNumber'] ?? ''), $reclosed['weekClosures']);
+    if (!in_array('2026-W50', $reclosedWeeks, true) || count($reclosed['weekReopens']) !== 0) {
+        throw new RuntimeException('Un cierre explícito posterior sí debe poder volver a cerrar la semana');
+    }
+    echo "✓ Test PASSED: guardado viejo no revive cierre reabierto\n";
+}
+
+function test_petty_cash_meta_rejects_wipe_on_reopen(): void {
+    $before = [
+        'weekClosures' => [
+            ['id' => 'c1', 'custodianId' => '7', 'weekNumber' => '2026-W50', 'carriedForward' => 50],
+        ],
+        'weekPreClosures' => [],
+        'fundDeliveries' => [
+            ['id' => 'd1', 'custodianId' => '7', 'weekNumber' => '2026-W50'],
+        ],
+        'weekReopens' => [],
+    ];
+    $admin = ['admin' => true, 'role' => 'admin'];
+    try {
+        grooflow_assert_petty_cash_meta_write($admin, $before, [
+            'weekClosures' => [],
+            'weekPreClosures' => [],
+            'fundDeliveries' => [],
+            'weekReopens' => [
+                ['id' => 'reopen-7-2026-W50', 'custodianId' => '7', 'weekNumber' => '2026-W50'],
+            ],
+        ]);
+        throw new RuntimeException('No debería aceptar una reapertura que vacía el historial');
+    } catch (RuntimeException $e) {
+        if (!str_contains($e->getMessage(), 'vaciando')) {
+            throw $e;
+        }
+    }
+    echo "✓ Test PASSED: reopen no puede vaciar cierres y dotaciones\n";
+}
+
 function test_petty_cash_closed_week_blocks_txn_write(): void {
     $closures = [
         ['custodianId' => '10', 'weekNumber' => '2026-W10'],
@@ -267,6 +388,9 @@ function test_grooflow_resource_store_multicurrency_validation(): void {
 test_petty_cash_fund_delivery_visible_without_location();
 test_petty_cash_meta_visible_to_auditoria();
 test_petty_cash_meta_reopen_requires_admin();
+test_petty_cash_meta_tombstone_beats_inferred_closure();
+test_petty_cash_meta_stale_write_keeps_reopen();
+test_petty_cash_meta_rejects_wipe_on_reopen();
 test_petty_cash_closed_week_blocks_txn_write();
 test_petty_cash_agregar_covers_editar_side_effects();
 test_fleet_agregar_covers_editar_side_effects();

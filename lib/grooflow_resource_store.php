@@ -277,6 +277,9 @@ function grooflow_write_resource(PDO $pdo, string $key, mixed $incoming, ?string
             $afterList = is_array($incoming) && array_is_list($incoming) ? $incoming : [];
             grooflow_assert_petty_cash_write($ctx, $beforeList, $afterList);
             $metaFull = grooflow_kv_get($pdo, 'data:pettyCashMeta');
+            if (is_array($metaFull)) {
+                $metaFull = grooflow_apply_petty_cash_meta_tombstones($metaFull);
+            }
             $closures = is_array($metaFull) && isset($metaFull['weekClosures']) && is_array($metaFull['weekClosures'])
                 ? $metaFull['weekClosures']
                 : [];
@@ -285,9 +288,10 @@ function grooflow_write_resource(PDO $pdo, string $key, mixed $incoming, ?string
             grooflow_receipt_assert_petty_cash_not_in_cashback($pdo, $beforeList, $afterList);
         }
         if ($key === 'data:pettyCashMeta') {
-            $beforeMeta = is_array($visible) ? $visible : [];
+            $visibleBefore = is_array($visible) ? $visible : [];
             $afterMeta = is_array($incoming) ? $incoming : [];
-            grooflow_assert_petty_cash_meta_write($ctx, $beforeMeta, $afterMeta);
+            $incoming = grooflow_sanitize_petty_cash_meta_write($visibleBefore, $afterMeta);
+            grooflow_assert_petty_cash_meta_write($ctx, $visibleBefore, $incoming);
         }
         // Correlativos globales de recibo/planilla: nunca bajar el siguiente número (todas las sedes/usuarios).
         if ($key === 'data:pettyCashPrintCounters') {
@@ -317,6 +321,9 @@ function grooflow_write_resource(PDO $pdo, string $key, mixed $incoming, ?string
                 throw new RuntimeException('Sin permiso para escribir datos fuera de tus sedes');
             }
             $value = grooflow_merge_scoped(is_array($full) ? $full : [], is_array($visible) ? $visible : [], $incoming);
+        }
+        if ($key === 'data:pettyCashMeta' && is_array($value)) {
+            $value = grooflow_sanitize_petty_cash_meta_write(is_array($full) ? $full : [], $value);
         }
         if ($key === 'data:transactions') {
             grooflow_assert_open_months($pdo, is_array($full) ? $full : [], $value);

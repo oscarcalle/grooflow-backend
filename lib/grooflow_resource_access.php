@@ -127,7 +127,7 @@ function grooflow_project_petty_cash_meta(array $ctx, array $value): array
     }
     $uid = (string) ($ctx['id'] ?? '');
     $out = $value;
-    foreach (['weekClosures', 'weekPreClosures', 'fundDeliveries'] as $field) {
+    foreach (['weekClosures', 'weekPreClosures', 'fundDeliveries', 'weekReopens'] as $field) {
         if (!isset($value[$field]) || !is_array($value[$field])) {
             continue;
         }
@@ -145,6 +145,170 @@ function grooflow_project_petty_cash_meta(array $ctx, array $value): array
     }
 
     return $out;
+}
+
+/**
+ * @param list<mixed> $reopens
+ * @return array<string, array<string, mixed>>
+ */
+function grooflow_petty_cash_reopen_index(array $reopens): array
+{
+    $out = [];
+    foreach ($reopens as $row) {
+        if (!is_array($row)) {
+            continue;
+        }
+        $cid = trim((string) ($row['custodianId'] ?? ''));
+        $wk = trim((string) ($row['weekNumber'] ?? ''));
+        if ($cid === '' || $wk === '') {
+            continue;
+        }
+        $key = $cid . '|' . strtolower($wk);
+        $prev = $out[$key] ?? null;
+        if ($prev === null || strcmp((string) ($row['reopenedAt'] ?? ''), (string) ($prev['reopenedAt'] ?? '')) >= 0) {
+            $out[$key] = $row;
+        }
+    }
+
+    return $out;
+}
+
+function grooflow_petty_cash_find_reopen(array $reopenIndex, string $custodianId, string $weekNumber): ?array
+{
+    foreach ($reopenIndex as $reopen) {
+        if (!is_array($reopen)) {
+            continue;
+        }
+        if (trim((string) ($reopen['custodianId'] ?? '')) !== $custodianId) {
+            continue;
+        }
+        if (grooflow_petty_cash_week_matches($weekNumber, (string) ($reopen['weekNumber'] ?? ''))) {
+            return $reopen;
+        }
+    }
+
+    return null;
+}
+
+/** Un cierre inferido no puede ganar a una reapertura explícita. */
+function grooflow_petty_cash_reopen_wins_over_closure(array $reopen, array $closure): bool
+{
+    if (str_starts_with((string) ($closure['id'] ?? ''), 'recon-cl-')) {
+        return true;
+    }
+    $reopenTs = strtotime((string) ($reopen['reopenedAt'] ?? ''));
+    $closeTs = strtotime((string) ($closure['closedAt'] ?? ''));
+    if ($reopenTs === false || $closeTs === false) {
+        return true;
+    }
+
+    return $reopenTs >= $closeTs;
+}
+
+/**
+ * Quita cierres cubiertos por una reapertura y descarta reaperturas ya superadas.
+ *
+ * @param array<string, mixed> $meta
+ * @return array<string, mixed>
+ */
+function grooflow_apply_petty_cash_meta_tombstones(array $meta): array
+{
+    $closures = isset($meta['weekClosures']) && is_array($meta['weekClosures']) ? $meta['weekClosures'] : [];
+    $reopens = isset($meta['weekReopens']) && is_array($meta['weekReopens']) ? $meta['weekReopens'] : [];
+    $reopenIndex = grooflow_petty_cash_reopen_index($reopens);
+    $keptClosures = [];
+    foreach ($closures as $closure) {
+        if (!is_array($closure)) {
+            continue;
+        }
+        $cid = trim((string) ($closure['custodianId'] ?? ''));
+        $wk = trim((string) ($closure['weekNumber'] ?? ''));
+        $reopen = ($cid !== '' && $wk !== '')
+            ? grooflow_petty_cash_find_reopen($reopenIndex, $cid, $wk)
+            : null;
+        if ($reopen !== null && grooflow_petty_cash_reopen_wins_over_closure($reopen, $closure)) {
+            continue;
+        }
+        $keptClosures[] = $closure;
+    }
+
+    $keptReopens = [];
+    foreach ($reopenIndex as $reopen) {
+        $cid = trim((string) ($reopen['custodianId'] ?? ''));
+        $wk = trim((string) ($reopen['weekNumber'] ?? ''));
+        $stillClosed = false;
+        foreach ($keptClosures as $closure) {
+            if (trim((string) ($closure['custodianId'] ?? '')) !== $cid) {
+                continue;
+            }
+            if (grooflow_petty_cash_week_matches((string) ($closure['weekNumber'] ?? ''), $wk)) {
+                $stillClosed = true;
+                break;
+            }
+        }
+        if (!$stillClosed) {
+            $keptReopens[] = $reopen;
+        }
+    }
+
+    $meta['weekClosures'] = array_values($keptClosures);
+    $meta['weekReopens'] = array_values($keptReopens);
+
+    return $meta;
+}
+
+/**
+ * Conserva reaperturas vigentes aunque otra sesión reenvíe el cierre inferido.
+ *
+ * @param array<string, mixed> $before
+ * @param array<string, mixed> $after
+ * @return array<string, mixed>
+ */
+function grooflow_sanitize_petty_cash_meta_write(array $before, array $after): array
+{
+    $beforeReopens = grooflow_petty_cash_reopen_index(
+        isset($before['weekReopens']) && is_array($before['weekReopens']) ? $before['weekReopens'] : []
+    );
+    $afterReopens = isset($after['weekReopens']) && is_array($after['weekReopens']) ? $after['weekReopens'] : [];
+    $afterReopenIndex = grooflow_petty_cash_reopen_index($afterReopens);
+    $afterClosures = isset($after['weekClosures']) && is_array($after['weekClosures']) ? $after['weekClosures'] : [];
+
+    foreach ($beforeReopens as $reopen) {
+        $cid = trim((string) ($reopen['custodianId'] ?? ''));
+        $wk = trim((string) ($reopen['weekNumber'] ?? ''));
+        if ($cid === '' || $wk === '') {
+            continue;
+        }
+        if (grooflow_petty_cash_find_reopen($afterReopenIndex, $cid, $wk) !== null) {
+            continue;
+        }
+        $explicitClose = false;
+        foreach ($afterClosures as $closure) {
+            if (!is_array($closure)) {
+                continue;
+            }
+            if (trim((string) ($closure['custodianId'] ?? '')) !== $cid) {
+                continue;
+            }
+            if (!grooflow_petty_cash_week_matches((string) ($closure['weekNumber'] ?? ''), $wk)) {
+                continue;
+            }
+            if (str_starts_with((string) ($closure['id'] ?? ''), 'recon-cl-')) {
+                continue;
+            }
+            if (!grooflow_petty_cash_reopen_wins_over_closure($reopen, $closure)) {
+                $explicitClose = true;
+                break;
+            }
+        }
+        if (!$explicitClose) {
+            $afterReopens[] = $reopen;
+        }
+    }
+
+    $after['weekReopens'] = array_values($afterReopens);
+
+    return grooflow_apply_petty_cash_meta_tombstones($after);
 }
 
 function grooflow_petty_cash_row_in_scope(array $ctx, array $row): bool
@@ -325,6 +489,22 @@ function grooflow_assert_petty_cash_meta_write(array $ctx, array $before, array 
     $afterClosures = isset($after['weekClosures']) && is_array($after['weekClosures'])
         ? $after['weekClosures']
         : [];
+    $beforeDeliveries = isset($before['fundDeliveries']) && is_array($before['fundDeliveries'])
+        ? $before['fundDeliveries']
+        : [];
+    $afterDeliveries = isset($after['fundDeliveries']) && is_array($after['fundDeliveries'])
+        ? $after['fundDeliveries']
+        : [];
+    $afterReopens = isset($after['weekReopens']) && is_array($after['weekReopens'])
+        ? $after['weekReopens']
+        : [];
+    $hadHistory = count($beforeClosures) > 0 || count($beforeDeliveries) > 0;
+    $wipedHistory = count($afterClosures) === 0 && count($afterDeliveries) === 0;
+    if ($hadHistory && $wipedHistory && count($afterReopens) > 0) {
+        throw new RuntimeException(
+            'No se puede guardar una reapertura vaciando cierres y dotaciones de caja chica.'
+        );
+    }
     $beforeIdx = grooflow_petty_cash_closure_index($beforeClosures);
     $afterIdx = grooflow_petty_cash_closure_index($afterClosures);
     $removed = [];
@@ -690,7 +870,9 @@ function grooflow_project_resource(array $ctx, string $key, mixed $value): mixed
         return array_values(array_filter($value, fn ($r) => is_array($r) && grooflow_petty_cash_row_in_scope($ctx, $r)));
     }
     if ($key === 'data:pettyCashMeta') {
-        return grooflow_project_petty_cash_meta($ctx, $value);
+        $meta = is_array($value) ? grooflow_apply_petty_cash_meta_tombstones($value) : [];
+
+        return grooflow_project_petty_cash_meta($ctx, $meta);
     }
     if (array_is_list($value)) return array_values(array_filter($value, fn ($r) => is_array($r) && grooflow_row_in_scope($ctx, $r)));
     // Object datasets: expose scoped record arrays only; credentials and global settings stay server-owned.
