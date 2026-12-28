@@ -69,6 +69,8 @@ CRITICAL_RELPATHS = [
     "backend/lib/grooflow_nomina_descuentos.php",
     "backend/lib/grooflow_firmas.php",
     "backend/lib/grooflow_descuentos_clinica.php",
+    "backend/lib/grooflow_descansos.php",
+    "backend/lib/grooflow_descansos_calc.php",
     "backend/lib/grooflow_deploy_guard.php",
     "backend/lib/grooflow_paths.php",
 ]

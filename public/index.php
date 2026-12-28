@@ -217,6 +217,14 @@ function grooflow_dispatch(PDO $pdo): void
         return;
     }
 
+    // Portal público de descansos y citas médicas (QR, sin login).
+    if (str_starts_with($path, '/public/descansos')) {
+        require_once dirname(__DIR__) . '/lib/grooflow_descansos.php';
+        if (grooflow_dm_public_dispatch($pdo, $path, $method)) {
+            return;
+        }
+    }
+
     // Ficha pública de equipo (QR de etiqueta) — sin autenticación.
     if ($path === '/public/inventory/equipment' && $method === 'GET') {
         require_once dirname(__DIR__) . '/lib/grooflow_inventory_public.php';
@@ -322,6 +330,12 @@ function grooflow_dispatch(PDO $pdo): void
     if ($path === '/telefonos' || str_starts_with($path, '/telefonos/')) {
         require_once dirname(__DIR__) . '/lib/grooflow_telefonos.php';
         grooflow_telefonos_dispatch($pdo, $path, $method);
+
+        return;
+    }
+    if ($path === '/descansos' || str_starts_with($path, '/descansos/')) {
+        require_once dirname(__DIR__) . '/lib/grooflow_descansos.php';
+        grooflow_dm_dispatch($pdo, $path, $method);
 
         return;
     }

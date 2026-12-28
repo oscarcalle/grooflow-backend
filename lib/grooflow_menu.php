@@ -94,6 +94,7 @@ function grooflow_menu_default_icon_color(string $moduloKey): string
         'Entrega de Uniformes' => 'text-indigo-400 group-hover/btn:text-indigo-300',
         'Marketing Eventos' => 'text-fuchsia-400 group-hover/btn:text-fuchsia-300',
         'Recursos Humanos' => 'text-blue-400 group-hover/btn:text-blue-300',
+        'Descansos y Citas' => 'text-teal-400 group-hover/btn:text-teal-300',
         'Catálogo Áreas' => 'text-sky-400 group-hover/btn:text-sky-300',
         'Catálogo Puestos' => 'text-indigo-400 group-hover/btn:text-indigo-300',
         'Catálogo Turnos' => 'text-violet-400 group-hover/btn:text-violet-300',
@@ -156,6 +157,7 @@ function grooflow_menu_default_leaves(): array
         ['section' => 'Recursos Humanos', 'label' => 'Puestos', 'ruta' => '/catalogo/puestos', 'modulo_key' => 'Catálogo Puestos', 'icono' => 'fa-briefcase'],
         ['section' => 'Recursos Humanos', 'label' => 'Turnos (catálogo)', 'ruta' => '/catalogo/turnos', 'modulo_key' => 'Catálogo Turnos', 'icono' => 'fa-clock'],
         ['section' => 'Recursos Humanos', 'label' => 'Directorio telefónico', 'ruta' => '/directorio-telefonico', 'modulo_key' => 'Directorio Telefónico', 'icono' => 'fa-phone'],
+        ['section' => 'Recursos Humanos', 'label' => 'Descansos y citas médicas', 'ruta' => '/descansos-citas', 'modulo_key' => 'Descansos y Citas', 'icono' => 'fa-notes-medical'],
         ['section' => 'Gestión', 'label' => 'Conciliación', 'ruta' => '/conciliacion', 'modulo_key' => 'Conciliación', 'icono' => 'fa-scale-balanced'],
         ['section' => 'Administración', 'label' => 'Banco de firmas', 'ruta' => '/banco-firmas', 'modulo_key' => 'Banco de Firmas', 'icono' => 'fa-file-signature'],
         ['section' => 'Administración', 'label' => 'Configuración', 'ruta' => '/configuracion', 'modulo_key' => 'Configuración', 'icono' => 'fa-sliders'],
@@ -255,6 +257,39 @@ function grooflow_menu_sync_catalog(PDO $pdo): void
     grooflow_menu_grant_nomina_descuentos($pdo);
     grooflow_menu_grant_banco_firmas($pdo);
     grooflow_menu_grant_prestamos($pdo);
+    grooflow_menu_grant_descansos($pdo);
+}
+
+function grooflow_menu_grant_descansos(PDO $pdo): void
+{
+    if (!grooflow_nivel_menu_table_exists($pdo)) {
+        return;
+    }
+    grooflow_menu_permissions_ensure_schema($pdo);
+    $menuId = (int) $pdo->query("SELECT id FROM grooflow_menu_opciones WHERE modulo_key = 'Descansos y Citas' LIMIT 1")->fetchColumn();
+    if ($menuId <= 0) {
+        return;
+    }
+    $niveles = $pdo->query("
+        SELECT DISTINCT nm.nivel_id
+        FROM grooflow_nivel_menu nm
+        JOIN grooflow_menu_opciones m ON m.id = nm.menu_id
+        WHERE nm.estado = 'activo' AND (
+            nm.nivel_id IN (1, 2)
+            OR (m.modulo_key = 'Recursos Humanos' AND nm.permiso_ver = 1)
+        )
+    ")->fetchAll(PDO::FETCH_COLUMN) ?: [];
+    $insert = $pdo->prepare('
+        INSERT INTO grooflow_nivel_menu (
+            nivel_id, menu_id, permiso_ver, permiso_agregar, permiso_editar, permiso_eliminar, permiso_exportar, permiso_configurar, estado
+        ) VALUES (?, ?, 1, 1, 1, 0, 1, 1, \'activo\')
+        ON DUPLICATE KEY UPDATE estado = \'activo\', permiso_ver = 1
+    ');
+    foreach (array_map('intval', $niveles) as $nivelId) {
+        if ($nivelId > 0) {
+            $insert->execute([$nivelId, $menuId]);
+        }
+    }
 }
 
 function grooflow_menu_grant_prestamos(PDO $pdo): void
